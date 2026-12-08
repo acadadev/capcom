@@ -33,7 +33,7 @@
 
 defaults:
   topic: /rosrider/diagnostics
-  ros_dir: /etc/ros/jazzy        # where *_upstart.d service dirs live on the robot
+  ros_dir: /etc/ros/autobot      # where *_upstart.d service dirs live on the robot
   listen: 3.0                    # --once: max seconds to wait for first message
   ssh_timeout: 5                 # seconds
   poll: 5.0                      # seconds between service polls (one graph bar each)

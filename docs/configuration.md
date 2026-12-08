@@ -42,7 +42,7 @@ The first robot in the list is the one `capcom` watches with no argument.
 | Key | Default | |
 |---|---|---|
 | `topic` | `/rosrider/diagnostics` | Diagnostics topic |
-| `ros_dir` | `/etc/ros/jazzy` | Where the `*_upstart.d` service directories are on the robot |
+| `ros_dir` | `/etc/ros/autobot` | Where the `*_upstart.d` service directories are on the robot |
 | `ssh_timeout` | `5` | ssh connect timeout, seconds |
 | `poll` | `5.0` | Seconds between service polls; also one sparkline bar |
 | `los` | `3.0` | Seconds without diagnostics before LOS (NO GO) |

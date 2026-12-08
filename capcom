@@ -39,7 +39,7 @@ DEFAULT_ROS_SETUP = [
 ]
 DEFAULTS = {
     'topic': '/rosrider/diagnostics',
-    'ros_dir': '/etc/ros/jazzy',
+    'ros_dir': '/etc/ros/autobot',
     'listen': 3.0,        # --once: max seconds to wait for the first message
     'ssh_timeout': 5,
     'poll': 5.0,          # seconds between service polls

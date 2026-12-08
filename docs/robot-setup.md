@@ -28,15 +28,15 @@ either one is not listed.
 
 1. **The systemd unit is named `<name>_upstart`**, for example
    `nav2_upstart.service`.
-2. **It has a directory `<name>_upstart.d` in `/etc/ros/jazzy`** on the
-   robot, for example `/etc/ros/jazzy/nav2_upstart.d`.
+2. **It has a directory `<name>_upstart.d` in `/etc/ros/autobot`** on the
+   robot, for example `/etc/ros/autobot/nav2_upstart.d`.
 
-capcom finds services by scanning `/etc/ros/jazzy/*_upstart.d`; each
+capcom finds services by scanning `/etc/ros/autobot/*_upstart.d`; each
 directory found is one row, named after it without `_upstart.d`
 (`nav2_upstart.d` → `NAV2`). On caretta that looks like:
 
 ```
-/etc/ros/jazzy/
+/etc/ros/autobot/
 ├── lidar_upstart.d/       → lidar_upstart.service     → LIDAR
 ├── nav2_upstart.d/        → nav2_upstart.service      → NAV2
 ├── rosrider_upstart.d/    → rosrider_upstart.service  → ROSRIDER
@@ -51,7 +51,7 @@ On a ROSRider robot each service is a small set of plain files:
 | `/lib/systemd/system/<name>_upstart.service` | The systemd unit |
 | `/usr/sbin/<name>_upstart-start` | Sets up the ROS environment and runs `ros2 launch` as the robot user |
 | `/usr/sbin/<name>_upstart-stop` | Stops it |
-| `/etc/ros/jazzy/<name>_upstart.d/installed_files` | The list of the files above |
+| `/etc/ros/autobot/<name>_upstart.d/installed_files` | The list of the files above |
 
 The layout comes from `robot_upstart`, which is no longer maintained; the
 files are now written and kept directly, without it.
@@ -61,11 +61,12 @@ directory. capcom only checks that the directory exists; what is inside it
 doesn't matter.
 
 ```bash
-sudo mkdir -p /etc/ros/jazzy/mynode_upstart.d   # mynode_upstart.service
+sudo mkdir -p /etc/ros/autobot/mynode_upstart.d   # mynode_upstart.service
 ```
 
-Another distro or place: set `ros_dir` in the config (for example
-`ros_dir: /etc/ros/humble`).
+Services somewhere else: set `ros_dir` in the config. `robot_upstart`
+itself puts them in `/etc/ros/<ros distro>`, so a robot set up with it needs,
+for example, `ros_dir: /etc/ros/jazzy`.
 
 If the list says `NO *_UPSTART.D SERVICES`, ssh works but nothing in
 `ros_dir` matches.

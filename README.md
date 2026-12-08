@@ -53,7 +53,7 @@ On the workstation:
 On the robot:
 
 - ROS nodes run as systemd services named `<name>_upstart`, each with a
-  directory `/etc/ros/jazzy/<name>_upstart.d`.
+  directory `/etc/ros/autobot/<name>_upstart.d`.
   Services that don't follow this are not shown; see
   [docs/robot-setup.md](docs/robot-setup.md#services)
 - `journalctl`, and `iw` for the Wi‑Fi gauge
@@ -62,11 +62,25 @@ On the robot:
 
 ## Install
 
+Clone it into your home directory and link the two programs into `~/bin`:
+
 ```bash
-git clone git@github.com:acadadev/capcom.git ~/Documents/REPOS/capcom
+git clone https://github.com/acadadev/capcom.git ~/capcom
 mkdir -p ~/bin
-ln -s ~/Documents/REPOS/capcom/capcom ~/bin/capcom
-ln -s ~/Documents/REPOS/capcom/diag_inject ~/bin/diag_inject
+ln -s ~/capcom/capcom ~/bin/capcom
+ln -s ~/capcom/diag_inject ~/bin/diag_inject
+```
+
+Put `~/bin` on your `PATH`, if it isn't already (`echo $PATH` to check):
+
+```bash
+echo 'export PATH="$HOME/bin:$PATH"' >> ~/.bashrc
+source ~/.bashrc
+```
+
+Then run it:
+
+```bash
 capcom
 ```
 
