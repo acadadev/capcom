@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""diag_inject - publish fake /rosrider/diagnostics packets with fault bits.
+
+Copies the robot's real messages (so volts/amps look normal), sets the
+requested fault bits, and keeps publishing them for a few seconds, like the
+board does while its fault latch is set. Meant for testing the `capcom`
+display. Real packets keep arriving too, so the lamps may flicker a little.
+
+  diag_inject duckiebot                    # FLT_R + M_AMP for 5 s (default)
+  diag_inject duckiebot -f V_LOW,POWER_ALERT -t 10
+  diag_inject duckiebot -t 0               # one single packet
+  diag_inject -d 77 -f FLT_L               # raw domain id
+
+Flags: POWER_ALERT R_AMP L_AMP M_AMP V_HIGH V_LOW AUX CMD_TIMEOUT (power)
+       FLT_R FLT_L (motor)
+"""
+import argparse
+import os
+import sys
+import time
+
+PWR_BITS = {'CMD_TIMEOUT': 0x80, 'POWER_ALERT': 0x40, 'R_AMP': 0x20,
+            'L_AMP': 0x10, 'M_AMP': 0x08, 'V_HIGH': 0x04, 'V_LOW': 0x02,
+            'AUX': 0x01}
+MOT_BITS = {'FLT_R': 0x80, 'FLT_L': 0x40}
+ROS_SETUP = ['/opt/ros/jazzy/setup.bash',
+             '~/workspaces/rosrider_ws/install/setup.bash']
+
+
+def ensure_ros():
+    try:
+        import rclpy  # noqa: F401
+        from rosrider_interfaces.msg import Diagnostics  # noqa: F401
+        return
+    except ImportError:
+        pass
+    if os.environ.get('_DIAG_INJECT_REEXEC'):
+        sys.exit('diag_inject: rclpy / rosrider_interfaces not available')
+    src = ' && '.join(f'source {os.path.expanduser(p)}' for p in ROS_SETUP
+                      if os.path.exists(os.path.expanduser(p)))
+    env = dict(os.environ, _DIAG_INJECT_REEXEC='1')
+    os.execvpe('bash', ['bash', '-c', f'{src} && exec python3 "$0" "$@"',
+                        os.path.abspath(__file__)] + sys.argv[1:], env)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__.split('\n')[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='\n'.join(__doc__.split('\n')[2:]))
+    ap.add_argument('robot', nargs='?', help='robot name from capcom.yaml')
+    ap.add_argument('-d', '--domain', type=int, help='ROS_DOMAIN_ID')
+    ap.add_argument('-f', '--flags', default='FLT_R,M_AMP',
+                    help='comma separated fault flags (default FLT_R,M_AMP)')
+    ap.add_argument('-t', '--time', type=float, default=5.0,
+                    help='seconds to keep injecting (default 5, 0 = one packet)')
+    ap.add_argument('-r', '--rate', type=float, default=50.0,
+                    help='packets per second while injecting (default 50)')
+    ap.add_argument('-c', '--config',
+                    help='config file (default: ~/.config/capcom.yaml, else '
+                         'capcom.yaml next to this program)')
+    args = ap.parse_args()
+    if args.config is None:                 # same lookup as capcom
+        here = os.path.dirname(os.path.realpath(__file__))
+        args.config = next(
+            (p for p in (os.path.expanduser('~/.config/capcom.yaml'),
+                         os.path.join(here, 'capcom.yaml'))
+             if os.path.exists(p)), os.path.join(here, 'capcom.yaml'))
+
+    topic = '/rosrider/diagnostics'
+    domain = args.domain
+    if domain is None:
+        if not args.robot:
+            ap.error('give a robot name or --domain')
+        import yaml
+        with open(args.config) as f:
+            cfg = yaml.safe_load(f) or {}
+        topic = (cfg.get('defaults') or {}).get('topic', topic)
+        match = [r for r in cfg.get('robots') or []
+                 if r.get('name') == args.robot]
+        if not match:
+            sys.exit(f'diag_inject: no robot named {args.robot}')
+        domain = int(match[0]['domain_id'])
+        topic = match[0].get('topic', topic)
+
+    pwr_set = mot_set = 0
+    for name in filter(None, (x.strip().upper() for x in args.flags.split(','))):
+        if name in PWR_BITS:
+            pwr_set |= PWR_BITS[name]
+        elif name in MOT_BITS:
+            mot_set |= MOT_BITS[name]
+        else:
+            sys.exit(f'diag_inject: unknown flag {name}')
+
+    ensure_ros()
+    import rclpy
+    from rclpy.qos import qos_profile_sensor_data
+    from rosrider_interfaces.msg import Diagnostics
+
+    rclpy.init(domain_id=domain)
+    node = rclpy.create_node(f'diag_inject_{os.getpid()}', enable_rosout=False,
+                             start_parameter_services=False)
+    real = []
+    node.create_subscription(Diagnostics, topic, real.append,
+                             qos_profile_sensor_data)
+    pub = node.create_publisher(Diagnostics, topic, 10)
+    try:
+        # one real message as template, and a matched subscriber to send to
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not (
+                real and pub.get_subscription_count() > 1):
+            rclpy.spin_once(node, timeout_sec=0.1)
+        if pub.get_subscription_count() <= 1:      # 1 = our own subscriber
+            sys.exit(f'diag_inject: nobody else subscribes to {topic} on '
+                     f'domain {domain}; nothing to inject into')
+        if not real:
+            print('diag_inject: no real message seen, using zeros',
+                  file=sys.stderr)
+        count = 0
+        period = 1.0 / max(1.0, args.rate)
+        stop = time.monotonic() + max(0.0, args.time)
+        while True:
+            msg = real[-1] if real else Diagnostics()   # newest real values
+            msg.power_status |= pwr_set
+            msg.motor_status |= mot_set
+            pub.publish(msg)
+            count += 1
+            if time.monotonic() >= stop:
+                break
+            t_next = time.monotonic() + period
+            while time.monotonic() < t_next:
+                rclpy.spin_once(node, timeout_sec=max(0.0, t_next -
+                                                     time.monotonic()))
+            del real[:-1]                               # keep only the newest
+        end = time.monotonic() + 0.3                    # let the last go out
+        while time.monotonic() < end:
+            rclpy.spin_once(node, timeout_sec=0.05)
+        print(f'injected {count} packet(s) over {args.time:g} s on domain '
+              f'{domain} {topic}: PWR {msg.power_status} MTR '
+              f'{msg.motor_status} ({args.flags.upper()})')
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

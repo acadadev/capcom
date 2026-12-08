@@ -1,0 +1,2277 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""capcom - 1960s mission control console for ROSRider robots.
+
+Shows each robot's ROS upstart services (over ssh, discovered from
+<ros_dir>/*_upstart.d like ~/bin/status) and its battery from
+rosrider_interfaces/Diagnostics (bus_voltage, bus_current) on the robot's
+ROS_DOMAIN_ID, with a strip chart of the bus voltage and current.
+
+One robot per run:  capcom            the first robot in the config
+                    capcom duckiebot  (or --robot duckiebot)
+Run one per terminal for several robots; a second `capcom` for the same
+robot refuses to start. Runs continuously (full screen) by default; --once
+prints a single report. Config: -c FILE, else ~/.config/capcom.yaml, else
+capcom.yaml next to this program (the one in the repo).
+"""
+import argparse
+import json
+import math
+import os
+import re
+import shlex
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from datetime import datetime
+
+# config: -c FILE, else the first of these that exists. The repo ships its
+# capcom.yaml next to the program (found through a ~/bin symlink too), so a
+# fresh clone runs as is; ~/.config/capcom.yaml overrides it per machine.
+CONFIGS = [os.path.expanduser('~/.config/capcom.yaml'),
+           os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                        'capcom.yaml')]
+DEFAULT_ROS_SETUP = [
+    '/opt/ros/jazzy/setup.bash',
+    '~/workspaces/rosrider_ws/install/setup.bash',
+]
+DEFAULTS = {
+    'topic': '/rosrider/diagnostics',
+    'ros_dir': '/etc/ros/jazzy',
+    'listen': 3.0,        # --once: max seconds to wait for the first message
+    'ssh_timeout': 5,
+    'poll': 5.0,          # seconds between service polls
+    'los': 3.0,           # seconds without diagnostics -> loss of signal
+    'rate_window': 5.0,   # seconds used to measure the message rate
+    'timebase': 600,      # chart width in seconds (+/- to change)
+    'history': 3600,      # seconds of battery history kept
+    'ping_interval': 1.0,  # seconds between pings
+    'ping_warn': 50.0,    # ms: latency above this is amber
+    'ping_bad': 200.0,    # ms: latency above this is red
+    'log_service': 'rosrider',  # service whose journal is shown first
+    'beep': True,         # beep when a robot goes to CAUTION / NO GO
+    'chart': 'dots',      # volts / amps charts: dots (small) or braille
+}
+TIMEBASES = [60, 300, 600, 1800, 3600]
+LAMP_W = 7                  # width of every annunciator lamp
+AMP_ROWS = 3                # current graph height in the layout budget;
+                            # drawn as tall as the volts chart (see draw)
+
+# status byte bits, as decoded by rosrider_smbus/read_status.py
+# lamps: (bit, label, severity)
+#   INFO: green box when lit, dim when not
+#   WARN: orange box when lit, dim when not          -> CAUTION
+#   STOP: red box when lit, dim when not             -> NO GO
+INFO, WARN, STOP = 0, 1, 2
+CMD_TIMEOUT = 0x80          # in PWR; shown on the readout line instead
+POWER_ALERT = 0x40          # in PWR; clear means POWER GOOD
+# (fault bits are latched by the board firmware; lamps show them as sent)
+PWR_LAMPS = [(0x20, 'R_AMP', STOP), (0x10, 'L_AMP', STOP),
+             (0x08, 'M_AMP', STOP), (0x04, 'V_HIGH', STOP),
+             (0x02, 'V_LOW', STOP), (0x01, 'AUX', INFO)]
+MOT_LAMPS = [(0x80, 'FLT_R', WARN), (0x40, 'FLT_L', WARN),
+             (0x04, 'MODE1', INFO), (0x08, 'MODE2', INFO)]
+# lamps shown in their colour but kept out of CAUTION / WARNING (and the beep)
+NO_ALARM = {'FLT_R', 'FLT_L'}
+
+
+def status_rows(pwr, mot):
+    """-> [(label, value, [text values], [(lamp, lit, severity)])]"""
+    def lamps(val, table):
+        return [(name, bool(val & bit), sev) for bit, name, sev in table]
+    # direction and drive mode are always lit; the label shows the state
+    mot_state = [('R_FWD' if mot & 0x20 else 'R_REV', True, INFO),
+                 ('L_FWD' if mot & 0x10 else 'L_REV', True, INFO),
+                 (f'DRIVE_{mot & 0x03}', True, INFO)]
+    # one POWER lamp, always lit: green = POWER GOOD, red = POWER ALERT
+    power = ('POWER', True, STOP if pwr & POWER_ALERT else INFO)
+    return [('PWR_STATUS', pwr, [], [power] + lamps(pwr, PWR_LAMPS)),
+            ('MTR_STATUS', mot, [], lamps(mot, MOT_LAMPS) + mot_state)]
+
+
+# --------------------------------------------------------------------------- #
+# config
+
+def load_config(path):
+    import yaml
+    with open(path) as f:
+        cfg = yaml.safe_load(f) or {}
+    defaults = dict(DEFAULTS)
+    defaults.update(cfg.get('defaults') or {})
+    robots = []
+    for r in cfg.get('robots') or []:
+        robot = dict(defaults)
+        robot.update(r)
+        robot.setdefault('host', robot['name'])
+        robot['domain_id'] = int(robot['domain_id'])
+        robot['services'] = robot.get('services') or {}
+        robots.append(robot)
+    return defaults, robots
+
+
+def ensure_ros(setup_files):
+    """Re-exec through bash with the ROS setup files sourced if rclpy or
+    rosrider_interfaces cannot be imported. Returns False if unavailable."""
+    try:
+        import rclpy  # noqa: F401
+        from rosrider_interfaces.msg import Diagnostics  # noqa: F401
+        return True
+    except ImportError:
+        pass
+    if os.environ.get('_CAPCOM_REEXEC'):
+        return False
+    sources = ' && '.join(
+        f'source {os.path.expanduser(p)}' for p in setup_files
+        if os.path.exists(os.path.expanduser(p)))
+    if not sources:
+        return False
+    env = dict(os.environ, _CAPCOM_REEXEC='1')
+    cmd = f'{sources} && exec python3 "$0" "$@"'
+    os.execvpe('bash', ['bash', '-c', cmd, os.path.abspath(__file__)]
+               + sys.argv[1:], env)
+
+
+# --------------------------------------------------------------------------- #
+# services over ssh
+
+REMOTE_SCRIPT = r'''
+for d in "%(ros_dir)s"/*_upstart.d; do
+    [ -d "$d" ] || continue
+    u=$(basename "$d" .d)
+    echo "@unit=$u"
+    echo "Enabled=$(systemctl is-enabled "$u" 2>/dev/null)"
+    systemctl show "$u" -p ActiveState,SubState,MainPID,ActiveEnterTimestamp 2>/dev/null
+    # processes in the unit's cgroup: executable name, or script for python
+    # (only for running units; disabled / stopped ones are skipped)
+    procs=""
+    cg=""
+    [ "$(systemctl is-active "$u" 2>/dev/null)" = active ] && \
+        cg=$(systemctl show "$u" -p ControlGroup --value 2>/dev/null)
+    if [ -n "$cg" ] && [ -r "/sys/fs/cgroup$cg/cgroup.procs" ]; then
+        for pid in $(cat "/sys/fs/cgroup$cg/cgroup.procs"); do
+            a=$(tr '\0' '\n' < /proc/$pid/cmdline 2>/dev/null | head -2)
+            n=$(basename "$(echo "$a" | sed -n 1p)" 2>/dev/null)
+            case "$n" in python*) n=$(basename "$(echo "$a" | sed -n 2p)" 2>/dev/null);; esac
+            procs="$procs $n"
+        done
+    fi
+    echo "Procs=$procs"
+done
+echo "@uptime=$(cut -d' ' -f1 /proc/uptime)"
+echo "@load=$(cut -d' ' -f1-3 /proc/loadavg) $(nproc 2>/dev/null)"
+echo "@temp=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"
+# Pi throttle flags: firmware sysfs file (path differs Pi 4 / Pi 5),
+# else vcgencmd
+thr=""
+for f in /sys/devices/platform/soc/soc:firmware/get_throttled \
+         /sys/devices/platform/*/*firmware*/get_throttled \
+         /sys/devices/platform/*/*/*firmware*/get_throttled; do
+    [ -r "$f" ] && { thr=$(cat "$f" 2>/dev/null); break; }
+done
+[ -z "$thr" ] && thr=$(vcgencmd get_throttled 2>/dev/null | cut -d= -f2)
+echo "@throttled=$thr"
+for i in /sys/class/net/*; do
+    [ -d "$i/wireless" ] || continue
+    l=$(iw dev "$(basename "$i")" link 2>/dev/null)
+    sig=$(echo "$l" | sed -n 's/.*signal: *\(-*[0-9]*\) dBm.*/\1/p')
+    rate=$(echo "$l" | sed -n 's/.*tx bitrate: *\([0-9.]*\) MBit.*/\1/p')
+    [ -n "$sig" ] && { echo "@wifi=$sig $rate"; break; }
+done
+'''
+
+
+def fetch_services(robot):
+    """-> dict(services=[...], uptime=float|None, error=str|None, t=monotonic)"""
+    res = {'services': [], 'uptime': None, 'error': None, 't': time.monotonic(),
+           'load': None, 'ncpu': None, 'temp': None, 'throttled': None,
+           'wifi': None, 'rate': None}
+    cmd = ['ssh', '-o', 'BatchMode=yes',
+           '-o', f'ConnectTimeout={int(robot["ssh_timeout"])}',
+           robot['host'], 'bash -s']
+    try:
+        p = subprocess.run(cmd, input=REMOTE_SCRIPT % robot, text=True,
+                           capture_output=True,
+                           timeout=int(robot['ssh_timeout']) + 10)
+    except subprocess.TimeoutExpired:
+        res['error'] = 'SSH TIMED OUT'
+        return res
+    res['t'] = time.monotonic()
+    if p.returncode != 0:
+        err = (p.stderr.strip().splitlines() or [f'ssh exit {p.returncode}'])[-1]
+        res['error'] = err.upper()
+        return res
+
+    services, cur = res['services'], None
+    for line in p.stdout.splitlines():
+        if line.startswith('@unit='):
+            cur = {'unit': line[6:]}
+            services.append(cur)
+        elif line.startswith('@uptime='):
+            try:
+                res['uptime'] = float(line[8:])
+            except ValueError:
+                pass
+        elif line.startswith('@temp='):       # millidegrees C
+            try:
+                res['temp'] = int(line[6:]) / 1000.0
+            except ValueError:
+                pass
+        elif line.startswith('@throttled='):  # Raspberry Pi firmware flags
+            try:
+                res['throttled'] = int(line[11:].strip(), 16)
+            except ValueError:
+                pass
+        elif line.startswith('@wifi='):       # signal dBm, tx bitrate Mbit/s
+            f = line[6:].split()
+            try:
+                res['wifi'] = int(f[0])
+                res['rate'] = float(f[1]) if len(f) > 1 else None
+            except (ValueError, IndexError):
+                pass
+        elif line.startswith('@load='):       # 1/5/15 min load, cpu count
+            try:
+                f = line[6:].split()
+                res['load'] = (float(f[0]), float(f[1]), float(f[2]))
+                res['ncpu'] = int(f[3]) if len(f) > 3 else None
+            except (ValueError, IndexError):
+                pass
+        elif cur is not None and '=' in line:
+            k, v = line.split('=', 1)
+            cur[k] = v
+    for s in services:
+        s['name'] = s['unit'].removesuffix('_upstart')
+        s['enabled'] = s.get('Enabled') or 'missing'
+        s['procs'] = (s.get('Procs') or '').split()
+        s['state'] = s.get('ActiveState') or 'unknown'
+        s['since'] = '-'
+        s['pid'] = '-'
+        if s['state'] in ('active', 'activating'):
+            if s.get('MainPID', '0') != '0':
+                s['pid'] = s['MainPID']
+            # "Wed 2026-12-03 13:49:07 +03" -> "13:49:07 03-DEC"
+            parts = s.get('ActiveEnterTimestamp', '').split()
+            if len(parts) >= 3:
+                try:
+                    t = datetime.strptime(f'{parts[1]} {parts[2]}',
+                                          '%Y-%m-%d %H:%M:%S')
+                    s['since'] = t.strftime('%H:%M:%S %d-%b').upper()
+                except ValueError:
+                    pass
+    return res
+
+
+def resolve_host(host):
+    """ssh alias -> real hostname (e.g. next -> next.local)."""
+    try:
+        p = subprocess.run(['ssh', '-G', host], capture_output=True,
+                           text=True, timeout=5, stdin=subprocess.DEVNULL)
+        for line in p.stdout.splitlines():
+            if line.startswith('hostname '):
+                return line.split(None, 1)[1]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return host
+
+
+def ping_once(host, timeout=1):
+    """-> round trip in ms, or None on no reply."""
+    try:
+        p = subprocess.run(['ping', '-n', '-c1', f'-W{timeout}', host],
+                           capture_output=True, text=True,
+                           timeout=timeout + 3, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for tok in p.stdout.split():
+        if tok.startswith('time='):
+            try:
+                return float(tok[5:])
+            except ValueError:
+                return None
+    return None
+
+
+# PING / WIFI / LOAD / TEMP sparklines share one time axis: one bar per
+# `poll` seconds (5 s), so a column is the same moment on all four lines.
+# Samples are kept with their time; enough for the widest screen.
+SPARK_KEEP = 1000            # poll samples (one per slot)
+PING_KEEP = SPARK_KEEP * 5   # ping samples (one per second)
+
+
+class PingMonitor:
+    """Pings one robot in the background."""
+
+    def __init__(self, robot, keep=PING_KEEP):
+        self.robot = robot
+        self.target = robot.get('ping_host')
+        self.samples = deque(maxlen=keep)     # (t, rtt ms or None)
+        self.stop = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        if not self.target:
+            self.target = resolve_host(self.robot['host'])
+        interval = float(self.robot['ping_interval'])
+        while not self.stop.is_set():
+            t0 = time.monotonic()
+            rtt = ping_once(self.target)
+            self.samples.append((time.monotonic(), rtt))
+            self.stop.wait(max(0.0, interval - (time.monotonic() - t0)))
+
+
+def ping_level(robot, ms):
+    if ms is None or ms >= float(robot['ping_bad']):
+        return 2
+    return 1 if ms >= float(robot['ping_warn']) else 0
+
+
+# --------------------------------------------------------------------------- #
+# service logs (journalctl over ssh)
+
+ANSI_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+SYSLOG_RE = re.compile(r'^<\d+>\w{3} [ \d]\d \d\d:\d\d:\d\d \S+: ')
+ROSLOG_RE = re.compile(r'^(?:\[[^\]]+\] )?\[(DEBUG|INFO|WARN|WARNING|ERROR|FATAL)\]'
+                       r'(?: \[[\d.]+\])? \[([^\]]+)\]: ?(.*)$')
+PRIO_LEVEL = {0: 'E', 1: 'E', 2: 'E', 3: 'E', 4: 'W', 5: 'I', 6: 'I', 7: 'D'}
+JOURNAL_FIELDS = 'MESSAGE,PRIORITY,__REALTIME_TIMESTAMP'
+
+
+def parse_journal(line):
+    """journalctl -o json line -> (hh:mm:ss, level letter, text) or None."""
+    try:
+        e = json.loads(line)
+    except ValueError:
+        return None
+    msg = e.get('MESSAGE', '')
+    if isinstance(msg, list):                  # non-utf8 messages
+        msg = bytes(msg).decode('utf-8', 'replace')
+    if msg is None:
+        return None
+    msg = ANSI_RE.sub('', msg).replace('\t', ' ').rstrip()
+    msg = SYSLOG_RE.sub('', msg)
+    if not msg.strip():
+        return None
+    try:
+        prio = int(e.get('PRIORITY', 6))
+    except ValueError:
+        prio = 6
+    level = PRIO_LEVEL.get(prio, 'I')
+    m = ROSLOG_RE.match(msg)
+    if m:
+        level = m.group(1)[0]
+        msg = f'{m.group(2)}: {m.group(3)}'
+    try:
+        ts = datetime.fromtimestamp(int(e['__REALTIME_TIMESTAMP']) / 1e6)
+        hms = ts.strftime('%H:%M:%S')
+    except (KeyError, ValueError):
+        hms = '--:--:--'
+    return hms, level, msg
+
+
+def journal_cmd(robot, unit, lines, follow):
+    remote = (f'exec journalctl -u {shlex.quote(unit)} -n {int(lines)} '
+              f'{"-f " if follow else ""}-o json '
+              f'--output-fields={JOURNAL_FIELDS} --no-pager')
+    return ['ssh', '-o', 'BatchMode=yes',
+            '-o', f'ConnectTimeout={int(robot["ssh_timeout"])}',
+            '-o', 'ServerAliveInterval=5', robot['host'], remote]
+
+
+def fetch_log(robot, unit, lines):
+    """-> list of (hms, level, text); one shot."""
+    try:
+        p = subprocess.run(journal_cmd(robot, unit, lines, False),
+                           capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL,
+                           timeout=int(robot['ssh_timeout']) + 10)
+    except subprocess.TimeoutExpired:
+        return [('--:--:--', 'E', 'ssh timed out')]
+    out = []
+    for line in p.stdout.splitlines():
+        e = parse_journal(line)
+        if e and (not out or out[-1] != e):
+            out.append(e)
+    return out
+
+
+class LogStream:
+    """Follows one service's journal on one robot (journalctl -f over ssh)."""
+
+    def __init__(self, robot, keep=2000):
+        self.robot = robot
+        self.lines = deque(maxlen=keep)
+        self.lock = threading.Lock()
+        self.unit = None
+        self.gen = 0
+        self.proc = None
+        self.closed = False
+
+    def follow(self, unit):
+        if unit == self.unit or self.closed:
+            return
+        with self.lock:
+            self.unit = unit
+            self.gen += 1
+            self.lines.clear()
+            gen = self.gen
+            self._kill()
+        threading.Thread(target=self._run, args=(unit, gen),
+                         daemon=True).start()
+
+    def _kill(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+
+    def _run(self, unit, gen):
+        while not self.closed and gen == self.gen:
+            try:
+                proc = subprocess.Popen(
+                    journal_cmd(self.robot, unit, 200, True),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, text=True, bufsize=1)
+            except OSError:
+                return
+            with self.lock:
+                if gen != self.gen or self.closed:
+                    proc.kill()
+                    return
+                self.proc = proc
+            for line in proc.stdout:
+                if gen != self.gen:
+                    break
+                entry = parse_journal(line)
+                if entry:
+                    with self.lock:
+                        # upstart logs some lines twice (stdout + logger)
+                        if gen == self.gen and not (
+                                self.lines and self.lines[-1] == entry):
+                            self.lines.append(entry)
+            proc.wait()
+            if gen != self.gen or self.closed:
+                return
+            with self.lock:
+                self.lines.append((datetime.now().strftime('%H:%M:%S'), 'W',
+                                   '--- log link lost, retrying ---'))
+            time.sleep(5)
+
+    def tail(self, n):
+        with self.lock:
+            return list(self.lines)[-n:] if n > 0 else []
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self._kill()
+
+
+SERVICE_ACTIONS = {           # key -> systemctl verb
+    'r': 'restart', 's': 'stop', 't': 'start', 'e': 'enable', 'd': 'disable'}
+
+
+def service_action(robot, unit, verb):
+    """systemctl <verb> <unit> on the robot. -> (ok, message)"""
+    assert verb in SERVICE_ACTIONS.values()
+    cmd = ['ssh', '-o', 'BatchMode=yes',
+           '-o', f'ConnectTimeout={int(robot["ssh_timeout"])}',
+           robot['host'], f'sudo -n /usr/bin/systemctl {verb} {shlex.quote(unit)}']
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=60)
+    except subprocess.TimeoutExpired:
+        return False, 'TIMED OUT'
+    if p.returncode == 0:
+        return True, 'DONE'
+    err = (p.stderr.strip().splitlines() or [f'exit {p.returncode}'])[-1]
+    return False, err
+
+
+POWER_ACTIONS = {'r': 'reboot', 'p': 'poweroff'}   # key -> /usr/sbin command
+
+
+def robot_power(robot, verb):
+    """reboot / poweroff the robot (passwordless sudo). The command runs
+    detached a second later so ssh can return cleanly. -> (ok, message)"""
+    assert verb in POWER_ACTIONS.values()
+    cmd = f'/usr/sbin/{verb}'
+    remote = (f'sudo -n -l {cmd} >/dev/null 2>&1 || '
+              f'{{ echo "sudo {verb} needs a password" >&2; exit 3; }}; '
+              f'nohup sh -c "sleep 1; sudo -n {cmd}" >/dev/null 2>&1 &')
+    try:
+        p = subprocess.run(
+            ['ssh', '-o', 'BatchMode=yes',
+             '-o', f'ConnectTimeout={int(robot["ssh_timeout"])}',
+             robot['host'], remote],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL,
+            timeout=30)
+    except subprocess.TimeoutExpired:
+        return False, 'TIMED OUT'
+    if p.returncode == 0:
+        return True, 'SENT'
+    return False, (p.stderr.strip().splitlines() or [f'exit {p.returncode}'])[-1]
+
+
+class ServicePoller:
+    """Polls one robot's services in the background."""
+
+    def __init__(self, robot):
+        self.robot = robot
+        self.result = None
+        # (t, value) per poll; value None = no link / no reading
+        self.loads = deque(maxlen=SPARK_KEEP)  # 1-min load average
+        self.wifis = deque(maxlen=SPARK_KEEP)  # wifi signal dBm
+        self.temps = deque(maxlen=SPARK_KEEP)  # CPU temperature
+        self.busy = False
+        self.kick = threading.Event()
+        self.stop = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while not self.stop.is_set():
+            t0 = time.monotonic()
+            self.busy = True
+            self.result = fetch_services(self.robot)
+            now = time.monotonic()
+            self.loads.append((now, self.result['load'][0]
+                               if self.result['load'] else None))
+            self.wifis.append((now, self.result['wifi']))
+            self.temps.append((now, self.result['temp']))
+            self.busy = False
+            # steady period (the ssh time counts), so one sample per slot
+            self.kick.wait(max(0.5, float(self.robot['poll']) - (now - t0)))
+            self.kick.clear()
+
+
+# --------------------------------------------------------------------------- #
+# battery over ROS: one rclpy context per domain, all spun from one thread
+# that is joined before the contexts are shut down (shutting a context down
+# under a spinning thread aborts the process).
+
+class Listener:
+    def __init__(self, robot, history):
+        import rclpy
+        from rclpy.context import Context
+        from rclpy.executors import SingleThreadedExecutor
+        from rclpy.qos import qos_profile_sensor_data
+        from rosrider_interfaces.msg import Diagnostics
+
+        self.robot = robot
+        self.lock = threading.Lock()
+        self.t_start = time.monotonic()
+        self.last = None            # (t, v, i, pwr, mot, sys, phase)
+        self.stamps = deque()       # receive times within rate_window
+        self.buckets = deque(maxlen=int(history) + 2)  # [sec, sum_v, sum_i, n]
+        # heartbeats of the services: (topic, frame) -> [sub?, t_sub, stamps]
+        # frame: count only messages carrying that tf child frame (for /tf,
+        # which several nodes share)
+        self.topics = {key: [None, None, deque()]
+                       for chk in robot['services'].values()
+                       if isinstance(chk, dict)
+                       for key in heartbeat_keys(chk)}
+        self.subs = {}              # topic -> subscription
+        # nodes to ask (list_parameters) whether they still answer
+        self.pings = {chk['node']: {'cli': None, 'fut': None, 't_sent': 0.0,
+                                    't_next': 0.0, 'ok': None, 'rtt': None}
+                      for chk in robot['services'].values()
+                      if isinstance(chk, dict) and chk.get('node')}
+        self.t_maint = 0.0
+
+        self.ctx = Context()
+        rclpy.init(context=self.ctx, domain_id=robot['domain_id'])
+        self.node = rclpy.create_node(
+            f'capcom_{os.getpid()}', context=self.ctx,
+            enable_rosout=False, start_parameter_services=False)
+        # best-effort subscriber matches reliable and best-effort publishers
+        self.node.create_subscription(Diagnostics, robot['topic'], self._cb,
+                                      qos_profile_sensor_data)
+        # optional: the running program's state text (latched, on change)
+        self.program = None
+        if robot.get('program_topic'):
+            from rclpy.qos import DurabilityPolicy, QoSProfile
+            from std_msgs.msg import String
+            self.node.create_subscription(
+                String, robot['program_topic'], self._program_cb,
+                QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.executor = SingleThreadedExecutor(context=self.ctx)
+        self.executor.add_node(self.node)
+
+    def _program_cb(self, msg):
+        with self.lock:
+            self.program = msg.data.strip()
+
+    def _cb(self, msg):
+        now = time.monotonic()
+        v, i = float(msg.bus_voltage), float(msg.bus_current)
+        sec = int(now)
+        with self.lock:
+            self.last = (now, v, i, msg.power_status, msg.motor_status,
+                         msg.system_status, msg.phase_error)
+            self.stamps.append(now)
+            win = float(self.robot['rate_window'])
+            while self.stamps and self.stamps[0] < now - win:
+                self.stamps.popleft()
+            if self.buckets and self.buckets[-1][0] == sec:
+                b = self.buckets[-1]
+                b[1] += v
+                b[2] += i
+                b[3] += 1
+            else:
+                self.buckets.append([sec, v, i, 1])
+
+    def snapshot(self):
+        now = time.monotonic()
+        win = float(self.robot['rate_window'])
+        with self.lock:
+            n = sum(1 for s in self.stamps if s >= now - win)
+            span = min(win, now - self.t_start)
+            snap = {
+                'last': self.last,
+                'age': (now - self.last[0]) if self.last else None,
+                'hz': n / span if span > 0.5 else None,
+                'buckets': list(self.buckets),
+                'since_start': now - self.t_start,
+                'program': self.program,
+            }
+        snap['rates'] = self.rates()          # takes the lock itself
+        return snap
+
+    def maintain(self):
+        """Subscribe (raw, no deserialization) to heartbeat topics once they
+        show up in the graph. Called from the spin thread only."""
+        now = time.monotonic()
+        if now - self.t_maint < 2.0 or not self.topics:
+            return
+        self.t_maint = now
+        missing = sorted({t for (t, _f) in self.topics if t not in self.subs})
+        if not missing:
+            return
+        from rclpy.qos import qos_profile_sensor_data
+        from rosidl_runtime_py.utilities import get_message
+        types = dict(self.node.get_topic_names_and_types())
+        for t in missing:
+            if not types.get(t):
+                continue
+            try:
+                cls = get_message(types[t][0])
+            except (AttributeError, ModuleNotFoundError, ValueError):
+                continue
+            plain = [e for (tt, f), e in self.topics.items() if tt == t and not f]
+            framed = {f: e for (tt, f), e in self.topics.items() if tt == t and f}
+            if framed:      # need to look inside: deserialize (tf is small)
+                def cb(m, plain=plain, framed=framed):
+                    for e in plain:
+                        self._tick(e)
+                    seen = {tr.child_frame_id for tr in getattr(m, 'transforms', [])}
+                    for f, e in framed.items():
+                        if f in seen:
+                            self._tick(e)
+                self.subs[t] = self.node.create_subscription(
+                    cls, t, cb, qos_profile_sensor_data)
+            else:           # rate only: raw bytes, no deserialization
+                def cb(_m, plain=plain):
+                    for e in plain:
+                        self._tick(e)
+                self.subs[t] = self.node.create_subscription(
+                    cls, t, cb, qos_profile_sensor_data, raw=True)
+            for e in plain + list(framed.values()):
+                e[0], e[1] = True, time.monotonic()
+
+    def ping_nodes(self):
+        """Ask each watched node for its parameter list (reads nothing,
+        changes nothing): an answer proves its executor is alive.
+        Called from the spin thread only."""
+        if not self.pings:
+            return
+        from rcl_interfaces.srv import ListParameters
+        now = time.monotonic()
+        every, timeout = float(self.robot['poll']), 2.0
+        for name, p in self.pings.items():
+            if p['cli'] is None:
+                p['cli'] = self.node.create_client(
+                    ListParameters, f'{name}/list_parameters')
+            fut = p['fut']
+            if fut is not None and not fut.done() and \
+                    now - p['t_sent'] > timeout:
+                p['cli'].remove_pending_request(fut)
+                with self.lock:
+                    p['fut'], p['ok'], p['rtt'] = None, False, None
+            if p['fut'] is None and now >= p['t_next']:
+                p['t_next'] = now + every
+                if not p['cli'].service_is_ready():
+                    if now - self.t_start > timeout + 3.0:
+                        with self.lock:
+                            p['ok'], p['rtt'] = False, None
+                    continue
+                p['t_sent'] = now
+                fut = p['cli'].call_async(ListParameters.Request(depth=1))
+                p['fut'] = fut
+                fut.add_done_callback(lambda f, p=p: self._pong(p, f))
+
+    def _pong(self, p, fut):
+        with self.lock:
+            if p['fut'] is not fut:          # timed out already
+                return
+            p['fut'] = None
+            p['ok'] = fut.exception() is None
+            p['rtt'] = (time.monotonic() - p['t_sent']) * 1000.0
+
+    def _tick(self, entry):
+        now = time.monotonic()
+        win = float(self.robot['rate_window'])
+        with self.lock:
+            entry[2].append(now)
+            while entry[2] and entry[2][0] < now - win:
+                entry[2].popleft()
+
+    def rates(self):
+        """(topic, frame) -> (hz, settled). settled = measured long enough."""
+        now = time.monotonic()
+        win = float(self.robot['rate_window'])
+        out = {}
+        with self.lock:
+            for t, (sub, t_sub, stamps) in self.topics.items():
+                if sub is None:        # not in the graph (yet)
+                    out[t] = (0.0, now - self.t_start > win)
+                    continue
+                span = min(win, now - t_sub)
+                n = sum(1 for x in stamps if x >= now - win)
+                out[t] = (n / span if span > 0.5 else 0.0, span >= min(win, 3.0))
+            for name, p in self.pings.items():
+                out[('@node', name)] = (p['ok'], p['rtt'])
+        return out
+
+
+class RosBus:
+    def __init__(self, robots, history):
+        self.listeners = {r['name']: Listener(r, history) for r in robots}
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._spin, daemon=True)
+        self.thread.start()
+
+    def _spin(self):
+        while not self.stop.is_set():
+            for lst in self.listeners.values():
+                try:
+                    lst.maintain()
+                    lst.ping_nodes()
+                    lst.executor.spin_once(timeout_sec=0.01)
+                except Exception:  # noqa: BLE001
+                    time.sleep(0.01)
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(timeout=3.0)
+        for lst in self.listeners.values():
+            try:
+                lst.executor.shutdown(timeout_sec=1.0)
+                lst.node.destroy_node()
+                lst.ctx.try_shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+# --------------------------------------------------------------------------- #
+# shared helpers
+
+GO, CAUTION, NOGO, ACQ = 'GO', 'CAUTION', 'NO GO', 'ACQ'
+
+
+# Raspberry Pi get_throttled: bits 0-3 happening now, bits 16-19 since boot
+THROTTLE_WORDS = [(0x1, 'UV'), (0x4, 'THROT'), (0x2, 'CAP'), (0x8, 'HOT')]
+THROTTLE_PAST = {'UV': '(UV)', 'THROT': '(TH)', 'CAP': '(CP)', 'HOT': '(HT)'}
+
+
+def throttle_text(flags):
+    """-> (text, now?) : first flag happening now, else first since boot"""
+    if flags is None:
+        return '-', False
+    for bit, word in THROTTLE_WORDS:
+        if flags & bit:
+            return word, True
+    for bit, word in THROTTLE_WORDS:
+        if flags & (bit << 16):
+            return THROTTLE_PAST[word], False
+    return 'OK', False
+
+
+def heartbeat_keys(chk):
+    """-> [(topic, frame)]. 'topic' is one topic or a list; a list item may
+    be 'topic' or {topic: ..., frame: ...}; a top-level 'frame' applies to a
+    single topic."""
+    t = chk.get('topic')
+    if not t:
+        return []
+    if isinstance(t, str):
+        return [(t, chk.get('frame'))]
+    keys = []
+    for item in t:
+        if isinstance(item, dict):
+            keys.append((item.get('topic'), item.get('frame')))
+        else:
+            keys.append((str(item), None))
+    return [k for k in keys if k[0]]
+
+
+def service_health(robot, s, rates):
+    """Liveness of an active service that has a check in the config.
+    -> (word, level 0/1/2, health text, reason) or None if not checked.
+    health text: '10.0 HZ' for a topic check, 'READY' / 'NO REPLY' for a node
+    check, '...' while still measuring, '-' when only processes are checked."""
+    chk = robot['services'].get(s['name'])
+    if not isinstance(chk, dict) or s['state'] != 'active':
+        return None
+    missing = [p for p in chk.get('procs') or [] if p not in s['procs']]
+    if missing:
+        return 'DEAD', 2, '-', 'NO ' + ' '.join(missing).upper()
+    if rates is None:                       # --once: processes only
+        return 'RUNNING', 0, '-', ''
+    level, health, reason = 0, '-', ''
+    node = chk.get('node')
+    if node:
+        ok, rtt = rates.get(('@node', node), (None, None))
+        if ok is None:
+            health = '...'
+        elif ok:
+            health = 'READY'
+        else:
+            level, health, reason = 1, 'NO REPLY', f'{node} NOT RESPONDING'
+    keys = [k for k in heartbeat_keys(chk) if k in rates]
+    if keys:
+        min_hz = float(chk.get('min_hz', 0.0))
+        meas = [(rates[k][0], rates[k][1], k[1] or k[0]) for k in keys]
+        if not all(settled for _, settled, _ in meas):
+            health = '...' if health in ('-', 'READY') else health
+        else:
+            hz, _, what = min(meas)             # the slowest topic counts
+            if level == 0:
+                health = f'{hz:4.1f} HZ'
+            if hz <= 0.0:
+                level, reason = 1, reason or f'{what} SILENT'
+            elif hz < min_hz:
+                level, reason = 1, reason or f'{what} < {min_hz:g} HZ'
+    return ('DEGRADED' if level else 'RUNNING'), level, health, reason.upper()
+
+
+def assess(robot, svc, tel):
+    """-> (GO / CAUTION / NO GO / ACQ, set of levels present: 1 caution,
+    2 warning) for one robot. A robot can have cautions and warnings at once."""
+    levels = set()
+    acquiring = False
+    if svc is None:
+        acquiring = True
+    elif svc['error']:
+        levels.add(2)
+    else:
+        if svc.get('throttled') and svc['throttled'] & 0xF:
+            levels.add(1)                   # Pi undervoltage / throttling now
+        rates = tel['rates'] if tel else None
+        for s in svc['services']:
+            if s['state'] == 'failed':
+                levels.add(2)
+            elif s['enabled'] == 'enabled' and s['state'] != 'active':
+                levels.add(1)
+            h = service_health(robot, s, rates)
+            if h and h[1]:
+                levels.add(h[1])
+    if tel is not None:
+        last = tel['last']
+        if last is None or tel['age'] > float(robot['los']):
+            if tel['since_start'] < float(robot['los']):
+                acquiring = True
+            else:
+                levels.add(2)
+        else:
+            levels |= {sev for *_, lamps in status_rows(*last[3:5])
+                       for name, lit, sev in lamps
+                       if lit and sev and name not in NO_ALARM}
+    worst = max(levels | {0})
+    if worst == 0 and acquiring:
+        return ACQ, levels
+    return (GO, CAUTION, NOGO)[worst], levels
+
+
+def fmt_hms(sec):
+    sec = int(sec)
+    return f'{sec // 3600:03d}:{sec // 60 % 60:02d}:{sec % 60:02d}'
+
+
+def fmt_span(sec):
+    return f'{sec}S' if sec < 60 else f'{sec / 60:g}M'
+
+
+# --------------------------------------------------------------------------- #
+# strip charts. Two styles (config `chart`):
+#   dots     the font's own small dots, one point per character cell and
+#            three heights per row:  ˙ top  · middle  . bottom
+#   braille  2 x 4 braille dots per cell: twice the detail, but terminals
+#            that draw braille themselves (gnome-terminal / VTE) or borrow it
+#            from another font show big square dots
+
+BRAILLE = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]]
+DOTS = '˙·.'
+SPARK = ' ▁▂▃▄▅▆▇█'
+
+
+def chart_cols(style):
+    """plot columns per character cell"""
+    return 2 if style == 'braille' else 1
+
+
+def plot_rows(values, cw, ch, lo, hi, style):
+    """Line plot of per-column values between lo and hi -> ch strings."""
+    if style != 'braille':
+        levels = ch * len(DOTS)
+        grid = [[' '] * cw for _ in range(ch)]
+        for j, v in enumerate(values[:cw]):
+            if v is None:
+                continue
+            y = round((hi - v) / (hi - lo) * (levels - 1))
+            y = min(levels - 1, max(0, y))
+            grid[y // len(DOTS)][j] = DOTS[y % len(DOTS)]
+        return [''.join(row) for row in grid]
+    dots_h = ch * 4
+    bits = [[0] * cw for _ in range(ch)]
+    prev = None
+    for j, v in enumerate(values[:cw * 2]):
+        if v is None:
+            prev = None
+            continue
+        y = round((hi - v) / (hi - lo) * (dots_h - 1))
+        y = min(dots_h - 1, max(0, y))
+        a, b = (y, y) if prev is None else (min(y, prev), max(y, prev))
+        for yy in range(a, b + 1):
+            bits[yy // 4][j // 2] |= BRAILLE[yy % 4][j % 2]
+        prev = y
+    return [''.join(chr(0x2800 + b) if b else ' ' for b in row)
+            for row in bits]
+
+
+def line_chart(values, cw, ch, style, min_span=0.05):
+    """Plain line plot (no colouring) of per-column values, scaled to fit.
+    -> None or dict(rows=[str], lo, hi)"""
+    present = [v for v in values if v is not None]
+    if not present:
+        return None
+    lo, hi = min(present), max(present)
+    if hi - lo < min_span:
+        mid = (hi + lo) / 2
+        lo, hi = mid - min_span / 2, mid + min_span / 2
+    pad = (hi - lo) * 0.1
+    lo, hi = max(0.0, lo - pad), hi + pad
+    return {'rows': plot_rows(values, cw, ch, lo, hi, style),
+            'lo': lo, 'hi': hi}
+
+
+def build_chart(robot, buckets, now, span, cw, ch, arows=AMP_ROWS):
+    """-> None or dict(rows=[[ (char, level) ]], lo, hi, amps=[A|None], imax)"""
+    style = robot.get('chart', 'dots')
+    per = chart_cols(style)
+    ncols = cw * per
+    bmap = {b[0]: b for b in buckets}
+    step = span / ncols
+    start = now - span
+    volts, amps = [None] * ncols, [None] * ncols
+    for j in range(ncols):
+        a = start + j * step
+        s0 = int(math.floor(a))
+        s1 = max(s0 + 1, int(math.ceil(a + step)))
+        sv = si = n = 0
+        for s in range(s0, s1):
+            b = bmap.get(s)
+            if b:
+                sv += b[1]
+                si += b[2]
+                n += b[3]
+        if n:
+            volts[j], amps[j] = sv / n, si / n
+    present = [v for v in volts if v is not None]
+    if not present:
+        return None
+
+    lo, hi = min(present), max(present)
+    if hi - lo < 0.2:
+        mid = (hi + lo) / 2
+        lo, hi = mid - 0.1, mid + 0.1
+    pad = (hi - lo) * 0.1
+    lo, hi = lo - pad, hi + pad
+
+    rows = [[(c, 0) for c in row]                 # (char, colour level)
+            for row in plot_rows(volts, cw, ch, lo, hi, style)]
+
+    amps_line = line_chart(amps, cw, arows, style)
+    cell_amps = []
+    for c in range(cw):
+        xs = [a for a in amps[per * c:per * c + per] if a is not None]
+        cell_amps.append(sum(xs) / len(xs) if xs else None)
+    imax = max([a for a in cell_amps if a is not None] + [0.1])
+    return {'rows': rows, 'lo': lo, 'hi': hi, 'amps': cell_amps,
+            'amps_line': amps_line,
+            'imax': imax}
+
+
+# --------------------------------------------------------------------------- #
+# --once: plain text report
+
+def run_once(robots, defaults, ros_ok, no_services, no_battery,
+             log_lines=0):
+    if sys.stdout.isatty():
+        G, R, Y, D, B, C, N = ('\033[32m', '\033[31m', '\033[33m', '\033[2m',
+                               '\033[1m', '\033[36m', '\033[0m')
+    else:
+        G = R = Y = D = B = C = N = ''
+    lvl_col = [G, Y, R]
+
+    def col_state(w):
+        c = (G if w in ('enabled', 'active') else R if w in ('failed', 'missing')
+             else Y if w in ('activating', 'deactivating', 'reloading') else D)
+        return f'{c}{w.upper():<9}{N}'
+
+    bus = None
+    if not no_battery and ros_ok:
+        bus = RosBus(robots, 10)
+    results = {}
+    pings = {}
+    logs = {}
+    threads = []
+    if log_lines:
+        for r in robots:
+            unit = f'{r["log_service"]}_upstart'
+            t = threading.Thread(
+                target=lambda r=r, unit=unit: logs.__setitem__(
+                    r['name'], fetch_log(r, unit, log_lines)),
+                daemon=True)
+            t.start()
+            threads.append(t)
+    for r in robots:
+        t = threading.Thread(
+            target=lambda r=r: pings.__setitem__(
+                r['name'], ping_once(r.get('ping_host')
+                                     or resolve_host(r['host']))),
+            daemon=True)
+        t.start()
+        threads.append(t)
+    if not no_services:
+        for r in robots:
+            t = threading.Thread(
+                target=lambda r=r: results.__setitem__(r['name'],
+                                                       fetch_services(r)),
+                daemon=True)
+            t.start()
+            threads.append(t)
+    try:
+        # wait just for the first diagnostics message from every robot
+        deadline = time.monotonic() + float(defaults['listen'])
+        while bus and time.monotonic() < deadline:
+            if all(lst.last for lst in bus.listeners.values()):
+                break
+            time.sleep(0.02)
+        for t in threads:
+            t.join()
+
+        out = []
+        for robot in robots:
+            svc = results.get(robot['name'])
+            up = (f'  UP {fmt_hms(svc["uptime"])}'
+                  if svc and svc['uptime'] is not None else '')
+            out.append(f'{B}{C}{robot["name"].upper()}{N}  {D}HOST '
+                       f'{robot["host"].upper()}  DOMAIN {robot["domain_id"]}'
+                       f'  MODEL {robot.get("model", "-").upper()}{up}{N}')
+            if svc and svc.get('load'):
+                l1, l5, l15 = svc['load']
+                cpus = f'  {D}CPUS{N} {svc["ncpu"]}' if svc.get('ncpu') else ''
+                out.append(f'  {D}LOAD{N} {l1:.2f} {l5:.2f} {l15:.2f}{cpus}')
+            if svc and not svc.get('error'):
+                parts = []
+                if svc.get('temp') is not None:
+                    parts.append(f'{D}TEMP{N} {svc["temp"]:.1f} C')
+                if svc.get('wifi') is not None:
+                    rate = f' {svc["rate"]:.0f} MBIT/S' if svc.get('rate') else ''
+                    parts.append(f'{D}WIFI{N} {svc["wifi"]} DBM{rate}')
+                txt, now = throttle_text(svc.get('throttled'))
+                if txt != '-':
+                    parts.append(f'{D}THR{N} {Y if now else ""}{txt}{N}')
+                if parts:
+                    out.append('  ' + '  '.join(parts))
+            ms = pings.get(robot['name'])
+            if ms is None:
+                out.append(f'  {D}PING{N} {R}NO REPLY{N}')
+            else:
+                out.append(f'  {D}PING{N} '
+                           f'{lvl_col[ping_level(robot, ms)]}{ms:.2f} MS{N}')
+            if not no_battery:
+                last = bus.listeners[robot['name']].last if bus else None
+                if not ros_ok:
+                    out.append(f'  {D}BATTERY: ROS NOT AVAILABLE{N}')
+                elif last is None:
+                    out.append(f'  {R}BATTERY: NO DATA ON '
+                               f'{robot["topic"]}{N}')
+                else:
+                    _, v, i, pwr, mot, _, ph = last
+                    c = G
+                    tmo = (f'  {Y}CMD_TIMEOUT{N}' if pwr & CMD_TIMEOUT
+                           else f'  {D}CMD OK{N}')
+                    out.append(f'  {D}VOLTS{N} {c}{B}{v:5.2f} V{N}  '
+                               f'{D}AMPS{N} {i:5.3f} A  '
+                               f'{D}PHASE{N} {ph:+05d}{tmo}')
+                    for label, val, info, lamps in status_rows(pwr, mot):
+                        lit = [(G, Y, R)[sev]
+                               + ('POWER_ALERT' if name == 'POWER' and sev
+                                  else 'POWER_GOOD' if name == 'POWER'
+                                  else name) + N
+                               for name, on, sev in lamps if on]
+                        out.append(f'  {D}{label}{N} {val:03d}  '
+                                   + ('  '.join(info + lit) or f'{D}OK{N}'))
+            if not no_services:
+                if svc['error']:
+                    out.append(f'  {R}SERVICES: {svc["error"]}{N}')
+                elif not svc['services']:
+                    out.append(f'  {D}NO *_UPSTART.D SERVICES IN '
+                               f'{robot["ros_dir"]}{N}')
+                else:
+                    out.append(f'  {B}{"SERVICE":<12} {"ENABLED":<9} '
+                               f'{"STATE":<9} {"PID":<8} SINCE{N}')
+                    for s in svc['services']:
+                        h = service_health(robot, s, None)   # processes only
+                        if h:
+                            st = f'{(G, Y, R)[h[1]]}{h[0]:<9}{N}'
+                        else:
+                            st = col_state(s['state'])
+                        why = f'  {R}{h[3]}{N}' if h and h[3] else ''
+                        out.append(f'  {s["name"].upper():<12} '
+                                   f'{col_state(s["enabled"])} {st} '
+                                   f'{s["pid"]:<8} {s["since"]}{why}')
+            if log_lines:
+                lv_col = {'E': R, 'F': R, 'W': Y, 'I': G, 'D': D}
+                out.append(f'  {B}LOG {robot["log_service"].upper()}'
+                           f'_UPSTART{N}')
+                for hms, lv, text in logs.get(robot['name'], []):
+                    c = lv_col.get(lv, G)
+                    out.append(f'  {D}{hms}{N} {c}{lv}{N} '
+                               f'{c if lv != "I" else ""}{text}{N}')
+            out.append('')
+        print('\n'.join(out), end='')
+    finally:
+        if bus:
+            bus.close()
+
+
+# --------------------------------------------------------------------------- #
+# mission control (curses)
+
+class MissionControl:
+    def __init__(self, scr, robots, defaults, bus, pollers, pingers, logs,
+                 ros_error, show_services, show_battery):
+        import curses
+        self.c = curses
+        self.scr = scr
+        self.robots = robots
+        self.bus = bus
+        self.pollers = pollers
+        self.pingers = pingers
+        self.logs = logs
+        self.focus = 0                   # the one robot (robots has one)
+        self.logview = False             # ⏎: log in place of the service list
+        self.logscroll = 0               # log view: rows up from the newest
+        self.logpage = 10                # log view: rows on screen (PgUp/Dn)
+        self.logrows = 0                 # log view: wrapped rows last frame
+        self.over = 0                    # panel rows cut on a short screen
+        self.confirm = None          # (kind, robot, arg): menu waiting for a key
+        self.beep = defaults.get('beep', True)
+        self.prev_state = {}         # robot -> last GO / CAUTION / NO GO
+        self.beeps = 0               # beeps still to sound, one per frame
+        self.beeped = {}             # (robot, state) -> time of last beep
+        self.msg = None              # (text, attr, until) shown in the footer
+        self.rowmap = None           # (cut row, rows cut, last row) for panels
+        self.volts_on = self.amps_on = True   # graphs fit on screen
+        self.amp_rows = AMP_ROWS         # amps chart rows (= volts chart)
+        self.sel = {r['name']: r['log_service'] for r in robots}
+        self.ros_error = ros_error
+        self.show_services = show_services
+        self.show_battery = show_battery
+        self.t0 = time.monotonic()
+        tb = int(defaults['timebase'])
+        self.tb_idx = min(range(len(TIMEBASES)),
+                          key=lambda k: abs(TIMEBASES[k] - tb))
+
+        curses.curs_set(0)
+        scr.timeout(250)
+        try:
+            curses.set_escdelay(25)      # ESC reacts at once, not after 1 s
+        except AttributeError:
+            pass
+        curses.start_color()
+        bk = curses.COLOR_BLACK
+        amber = 214 if curses.COLORS >= 256 else curses.COLOR_YELLOW
+        green = 46 if curses.COLORS >= 256 else curses.COLOR_GREEN
+        curses.init_pair(1, green, bk)                 # phosphor
+        curses.init_pair(2, amber, bk)                 # caution
+        curses.init_pair(3, curses.COLOR_RED, bk)      # alarm
+        curses.init_pair(4, curses.COLOR_WHITE, bk)    # headings
+        # yellow text: notices that are not alarms (CMD_TIMEOUT)
+        curses.init_pair(10, 226 if curses.COLORS >= 256
+                         else curses.COLOR_YELLOW, bk)
+        curses.init_pair(5, bk, green)                 # lamp GO
+        curses.init_pair(6, bk, amber)                 # lamp CAUTION
+        curses.init_pair(7, curses.COLOR_WHITE, curses.COLOR_RED)  # NO GO
+        curses.init_pair(8, curses.COLOR_CYAN, bk)
+        # muted red for the ping graph (not full alarm red)
+        curses.init_pair(9, 131 if curses.COLORS >= 256 else curses.COLOR_RED,
+                         bk)
+        P = curses.color_pair
+        self.GRN = P(1)
+        self.GRN_B = P(1) | curses.A_BOLD
+        self.DIM = P(1) | curses.A_DIM
+        self.AMB = P(2) | curses.A_BOLD
+        self.RED = P(3) | curses.A_BOLD
+        self.WHT = P(4) | curses.A_BOLD
+        self.CYN = P(8) | curses.A_BOLD
+        self.YEL = P(10) | curses.A_BOLD
+        self.MRED = P(9) if curses.COLORS >= 256 else P(9) | curses.A_DIM
+        self.LAMP = {GO: P(5) | curses.A_BOLD, CAUTION: P(6) | curses.A_BOLD,
+                     NOGO: P(7) | curses.A_BOLD, ACQ: P(6)}
+        self.LVL = [self.GRN_B, self.AMB, self.RED]
+        scr.bkgd(' ', P(1))
+
+    # -- drawing primitives ------------------------------------------------- #
+
+    def put(self, y, x, text, attr=0, maxx=None):
+        h, w = self.scr.getmaxyx()
+        if self.rowmap is not None:          # panel drawing: see draw()
+            cut, n, last = self.rowmap
+            if cut <= y < cut + n:
+                return x                     # row cut out of the middle
+            if y >= cut + n:
+                y -= n
+            if y > last:
+                return x                     # never onto the footer
+        maxx = w if maxx is None else min(maxx, w)
+        if y < 0 or y >= h or x >= maxx:
+            return x
+        text = text[:max(0, maxx - x)]
+        if y == h - 1 and x + len(text) >= w:
+            text = text[:w - x - 1]
+        try:
+            self.scr.addstr(y, x, text, attr)
+        except self.c.error:
+            pass
+        return x + len(text)
+
+    def segs(self, y, x, parts, maxx):
+        for text, attr in parts:
+            x = self.put(y, x, text, attr, maxx)
+        return x
+
+    def blink(self):
+        return int(time.monotonic() * 2) % 2 == 0
+
+    # -- main loop ---------------------------------------------------------- #
+
+    def run(self):
+        while True:
+            self.draw()
+            if self.beeps:                   # spaced: one per 250 ms frame
+                self.c.beep()
+                self.beeps -= 1
+            k = self.scr.getch()
+            if self.confirm is not None:     # menu open: the key runs it
+                if k == -1:
+                    continue
+                kind, robot, arg = self.confirm
+                self.confirm = None
+                key = chr(k).lower() if 0 < k < 256 else None
+                if kind == 'power' and key in POWER_ACTIONS:
+                    self.start_power(robot, POWER_ACTIONS[key])
+                else:
+                    self.say('CANCELLED', self.DIM, 3)
+                continue
+            if k in (ord('q'), ord('Q')):
+                return
+            if self.logview:
+                self.logview_key(k)
+                continue
+            if k in (10, 13, self.c.KEY_ENTER) and self.show_services:
+                if self.selected_service(self.robots[self.focus]):
+                    self.logview, self.logscroll = True, 0
+            if k in (ord('p'), ord('P')):
+                self.confirm = ('power', self.robots[self.focus], None)
+            if k in (ord('+'), ord('='), self.c.KEY_RIGHT):
+                self.tb_idx = min(len(TIMEBASES) - 1, self.tb_idx + 1)
+            elif k in (ord('-'), ord('_'), self.c.KEY_LEFT):
+                self.tb_idx = max(0, self.tb_idx - 1)
+            elif k in (ord('r'), ord('R')):
+                for p in self.pollers.values():
+                    p.kick.set()
+            elif k in (self.c.KEY_UP, self.c.KEY_DOWN, ord('k'), ord('j')):
+                self.move_sel(-1 if k in (self.c.KEY_UP, ord('k')) else 1)
+
+    def logview_key(self, k):
+        """Keys while the service log is shown in place of the list."""
+        c = self.c
+        robot = self.robots[self.focus]
+        page = max(1, self.logpage - 1)
+        if k in (27, 10, 13, c.KEY_ENTER, c.KEY_BACKSPACE, 127):
+            self.logview = False                     # back to the list
+        elif k in (c.KEY_UP, ord('k')):
+            self.logscroll += 1
+        elif k in (c.KEY_DOWN, ord('j')):
+            self.logscroll = max(0, self.logscroll - 1)
+        elif k == c.KEY_PPAGE:
+            self.logscroll += page
+        elif k == c.KEY_NPAGE:
+            self.logscroll = max(0, self.logscroll - page)
+        elif k in (c.KEY_HOME, ord('g')):
+            self.logscroll = 10 ** 6                 # clamped when drawn
+        elif k in (c.KEY_END, ord('G')):
+            self.logscroll = 0                       # follow the newest
+        elif k in (ord('p'), ord('P')):
+            self.confirm = ('power', robot, None)
+        elif 0 < k < 256 and chr(k).lower() in SERVICE_ACTIONS:
+            sel = self.selected_service(robot)       # runs at once, no Y
+            if sel:
+                self.start_action(robot, sel['unit'],
+                                  SERVICE_ACTIONS[chr(k).lower()])
+
+    def check_escalation(self, name, state):
+        """Beep when a robot gets worse: GO -> CAUTION once, to NO GO three
+        times. Getting better, or the first state after start, is silent."""
+        rank = {GO: 0, CAUTION: 1, NOGO: 2}
+        if state not in rank:                # ACQ: still starting up
+            return
+        prev = self.prev_state.get(name)
+        self.prev_state[name] = state
+        if prev is None or not self.beep or rank[state] <= rank[prev]:
+            return
+        now = time.monotonic()               # a flickering fault: once / 10 s
+        if now - self.beeped.get((name, state), -1e9) < 10.0:
+            return
+        self.beeped[(name, state)] = now
+        self.beeps = max(self.beeps, 3 if state == NOGO else 1)
+
+    def say(self, text, attr, seconds):
+        self.msg = (text, attr, time.monotonic() + seconds)
+
+    def start_power(self, robot, verb):
+        name = robot['name'].upper()
+        self.say(f'{verb.upper()} {name}...', self.AMB, 30)
+
+        def work():
+            ok, why = robot_power(robot, verb)
+            if ok:
+                self.say(f'{verb.upper()} {name}: SENT', self.GRN_B, 8)
+            else:
+                self.say(f'{verb.upper()} FAILED {name}: {why.upper()}',
+                         self.RED, 12)
+        threading.Thread(target=work, daemon=True).start()
+
+    def start_action(self, robot, unit, verb):
+        name = f'{unit.upper()} ON {robot["name"].upper()}'
+        self.say(f'{verb.upper()} {name}...', self.AMB, 60)
+
+        def work():
+            ok, why = service_action(robot, unit, verb)
+            if ok:
+                self.say(f'{verb.upper()} {name}: DONE', self.GRN_B, 6)
+            else:
+                self.say(f'{verb.upper()} FAILED {name}: {why.upper()}',
+                         self.RED, 12)
+            p = self.pollers.get(robot['name'])
+            if p:
+                p.kick.set()                       # refresh the table now
+        threading.Thread(target=work, daemon=True).start()
+
+    def services_of(self, robot):
+        res = self.pollers[robot['name']].result if self.pollers else None
+        return (res or {}).get('services') or []
+
+    def move_sel(self, step):
+        robot = self.robots[self.focus]
+        names = [s['name'] for s in self.services_of(robot)]
+        if not names:
+            return
+        cur = self.sel[robot['name']]
+        i = names.index(cur) if cur in names else 0
+        self.sel[robot['name']] = names[(i + step) % len(names)]
+
+    def selected_service(self, robot):
+        """-> service dict being logged for this robot, or None."""
+        svcs = self.services_of(robot)
+        if not svcs:
+            return None
+        for s in svcs:
+            if s['name'] == self.sel[robot['name']]:
+                return s
+        self.sel[robot['name']] = svcs[0]['name']
+        return svcs[0]
+
+    def draw(self):
+        scr = self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        now = time.monotonic()
+
+        states = {}
+        tels = {}
+        levels = set()                  # cautions / warnings on any robot
+        for r in self.robots:
+            svc = self.pollers[r['name']].result if self.show_services else None
+            tel = None
+            if self.bus and self.show_battery:
+                tel = self.bus.listeners[r['name']].snapshot()
+            tels[r['name']] = tel
+            if not self.show_services:
+                svc = {'error': None, 'services': []}
+            states[r['name']], lv = assess(r, svc, tel)
+            self.check_escalation(r['name'], states[r['name']])
+            levels |= lv
+
+        # header bar
+        g = time.gmtime()
+        gmt = f'GMT {g.tm_yday:03d}:{g.tm_hour:02d}:{g.tm_min:02d}:{g.tm_sec:02d}'
+        met = f'MET {fmt_hms(now - self.t0)}'
+        bar = self.LAMP[GO]
+        self.put(0, 0, ' ' * w, bar)
+        self.put(0, max(0, (w - len(met)) // 2), met, bar)
+        self.put(0, max(0, w - len(gmt) - 1), gmt, bar)
+
+        # footer
+        tb = TIMEBASES[self.tb_idx]
+        foot = [(' Q ', self.WHT), ('ABORT   ', self.DIM),
+                ('+/- ', self.WHT), (f'TIMEBASE {fmt_span(tb)}   ', self.DIM),
+                ('R ', self.WHT), ('RECYCLE   ', self.DIM)]
+        if self.show_services:
+            foot += [('↑↓ ', self.WHT), ('SERVICE   ', self.DIM),
+                     ('⏎ ', self.WHT), ('LOG   ', self.DIM)]
+        foot += [('P ', self.WHT), ('POWER', self.DIM)]
+        if self.logview:
+            foot = [(' ESC ', self.WHT), ('BACK  ', self.DIM),
+                    ('↑↓ PGUP/DN ', self.WHT), ('SCROLL  ', self.DIM),
+                    ('END ', self.WHT), ('FOLLOW  ', self.DIM)]
+            for key, verb in SERVICE_ACTIONS.items():
+                foot += [(f'{key.upper()} ', self.WHT),
+                         (f'{verb.upper()}  ', self.DIM)]
+        if self.confirm is not None:
+            kind, robot, arg = self.confirm
+            rname = robot['name'].upper()
+            if kind == 'power':
+                foot = [(f' {rname} POWER ', self.LAMP[CAUTION]), ('  ', 0)]
+                for key, verb in POWER_ACTIONS.items():
+                    foot += [(f'{key.upper()} ', self.WHT),
+                             (f'{verb.upper()}  ', self.DIM)]
+                foot += [('OTHER ', self.WHT), ('CANCEL', self.DIM)]
+        elif self.msg and time.monotonic() < self.msg[2]:
+            foot = [(' ' + self.msg[0] + ' ', self.msg[1])]
+        # one lamp per kind: CAUTION (orange) and WARNING (red) can both be lit
+        lamps = []
+        if 1 in levels:
+            lamps.append((' CAUTION ', self.LAMP[CAUTION]))
+        if 2 in levels:
+            lamps.append((' WARNING ', self.LAMP[NOGO] if self.blink()
+                          else self.RED))
+        if not lamps:
+            if ACQ in states.values():
+                lamps.append((' ACQUIRING ', self.AMB))
+            else:
+                lamps.append((' ALL SYSTEMS GO ', self.LAMP[GO]))
+        x = w - 1 - sum(len(t) for t, _ in lamps) - (len(lamps) - 1)
+        # keys stop at the lamps: drop whole KEY LABEL pairs from the end
+        while len(foot) > 2 and sum(len(t) for t, _ in foot) > x - 1:
+            foot = foot[:-2]
+        self.segs(h - 1, 0, foot, max(0, x - 1))
+        for k, (txt, attr) in enumerate(lamps):
+            x = self.put(h - 1, max(0, x), txt, attr)
+            x += 1
+
+        # one robot, one full-width panel: fixed rows, the rest shared by
+        # the chart and the log
+        r = self.robots[0]
+        avail = h - 2
+        nsvc = len((self.pollers[r['name']].result or {})
+                   .get('services') or [1]) if self.show_services else 0
+        program = bool(self.bus) and bool(r.get('program_topic'))
+        fixed = self.panel_fixed_rows(nsvc, program)
+        spare = avail - fixed
+        if self.show_services:
+            ch = max(2, min(10, (spare - 1) * 2 // 5))
+            nlog = spare - 1 - ch            # 1: log separator
+            if nlog < 2:                     # short screen: no log section,
+                nlog = 0                     # its rows go to the chart
+                ch = max(2, min(10, spare))
+            else:
+                fixed += 1
+        else:
+            ch = max(2, min(16, spare))
+            nlog = 0
+        # still too short: the graphs give way to the services list,
+        # first the amps graph (separator + rows), then the volts chart
+        self.amps_on = self.volts_on = self.show_battery
+        if self.show_battery and fixed + ch + nlog > avail:
+            self.amps_on = False
+            fixed -= 1 + AMP_ROWS
+            ch = max(2, min(10, avail - fixed - nlog))
+            if fixed + ch + nlog > avail:
+                self.volts_on = False
+                fixed -= 1                   # chart separator
+                ch = 0
+        # volts and amps charts share their rows equally; an odd row goes
+        # to the log (or to the volts chart when there is no log)
+        self.amp_rows = AMP_ROWS
+        if self.amps_on:
+            pool = ch + AMP_ROWS
+            self.amp_rows = max(2, pool // 2)
+            fixed += self.amp_rows - AMP_ROWS
+            ch = pool - self.amp_rows
+            if ch > self.amp_rows and nlog:
+                ch, nlog = ch - 1, nlog + 1
+        height = fixed + ch + nlog
+        if not self.volts_on:
+            height = max(height, avail)      # spare rows: pad inside the box
+        self.nlog = nlog
+
+        # the footer is the bottom row whatever the panels need: a panel
+        # still taller than the screen loses rows from its middle (end of
+        # the services list), keeping its PWR / MTR status box and border
+        y = 1
+        keep = 4 if self.show_battery else 1    # sep, PWR, MTR, border
+        over = max(0, height - avail)
+        self.over = over
+        cut = max(y + 1, y + height - keep - over)
+        self.rowmap = (cut, over, h - 2)
+        try:
+            self.draw_panel(y, 0, w, ch, height, 0, r,
+                            states[r['name']], tels[r['name']], tb)
+            if self.show_services:
+                sel = self.selected_service(r)
+                if sel:
+                    self.logs[r['name']].follow(sel['unit'])
+        finally:
+            self.rowmap = None
+        scr.noutrefresh()
+        self.c.doupdate()
+
+    def panel_fixed_rows(self, nsvc, program=False):
+        rows = 11  # top, info, ping / wifi / load / temp (sep + line each), bottom
+        if program:
+            rows += 2          # program separator + line
+        if self.show_battery:
+            rows += 4 + 1 + AMP_ROWS + 2  # seps, readout, amps, status
+        if self.show_services:
+            rows += 2 + nsvc   # separator, header
+        return rows
+
+    def draw_panel(self, y0, x0, pw, ch, height, idx, robot, state, tel, tb):
+        ix, ex = x0 + 2, x0 + pw - 2      # inner start / end (exclusive)
+        iw = ex - ix
+        y = y0
+        frame = self.GRN
+
+        # top border with title and GO lamp
+        self.put(y, x0, '┌' + '─' * (pw - 2) + '┐', frame)
+        focused = False                  # one robot: title in white
+        self.segs(y, x0 + 2, [
+            ('┤ ', frame),
+            (robot['name'].upper(),
+             self.LAMP[GO] if focused else self.WHT), (' ├', frame)],
+            ex)
+        lamp_txt = f' {state} '
+        if state == NOGO and not self.blink():
+            lamp_attr = self.RED
+        else:
+            lamp_attr = self.LAMP[state]
+        lx = ex - len(lamp_txt) - 2
+        self.segs(y, lx, [('┤', frame), (lamp_txt, lamp_attr), ('├', frame)],
+                  x0 + pw)
+        y += 1
+
+        def side(yy):
+            self.put(yy, x0, '│', frame)
+            self.put(yy, x0 + pw - 1, '│', frame)
+
+        def sep(yy, label=None):
+            self.put(yy, x0, '├' + '─' * (pw - 2) + '┤', frame)
+            if label:
+                self.put(yy, x0 + 2, f' {label} ', self.WHT)
+
+        # info line
+        poller = self.pollers.get(robot['name'])
+        svc = poller.result if poller else None
+        side(y)
+        # same grid as PING / LOAD: label | value | boxes at 17, 27 | 47
+        g = self.GRID
+        self.put(y, ix, 'HOST', self.DIM, ex)
+        self.put(y, ix + g[0], robot['host'].upper()[:9], self.GRN_B, ex)
+        self.segs(y, ix + g[1], [('DOMAIN ', self.DIM),
+                                 (f'{robot["domain_id"]:02d}', self.GRN_B)], ex)
+        if svc and svc['uptime'] is not None:
+            up = svc['uptime'] + (time.monotonic() - svc['t'])
+            self.segs(y, ix + g[2], [('UP ', self.DIM),
+                                     (fmt_hms(up), self.GRN_B)], ex)
+        self.segs(y, ix + self.GRAPH_COL,
+                  [('MODEL ', self.DIM),
+                   (str(robot.get('model', '-')).upper(), self.GRN_B)], ex)
+        y += 1
+
+        # ping latency
+        sep(y)
+        y += 1
+        side(y)
+        self.draw_ping(y, ix, ex, robot)
+        y += 1
+
+        # wifi, system load, temperature: one section each
+        for draw in (self.draw_wifi, self.draw_load, self.draw_temp):
+            sep(y)
+            y += 1
+            side(y)
+            draw(y, ix, ex, poller)
+            y += 1
+
+        if self.show_battery:
+            sep(y)
+            y += 1
+            y = self.draw_power(y, ix, ex, iw, ch, robot, tel, tb, side, sep)
+
+        if self.bus and robot.get('program_topic'):
+            sep(y)
+            y += 1
+            side(y)
+            self.draw_program(y, ix, ex, tel)
+            y += 1
+
+        if self.show_services:
+            sep(y)
+            y += 1
+            sel = self.selected_service(robot)
+            tail = 3 if self.show_battery else 0         # status box below
+            if self.logview and sel:
+                # everything down to the status box; rows a short screen
+                # cuts are taken off here, so the newest lines stay
+                nrows = max(1, y0 + height - 1 - tail - y - self.over)
+                self.draw_logview(y, ix, ex, robot, side, nrows, sel,
+                                  tel['rates'] if tel else None)
+                y += nrows
+            else:
+                self.logview = False
+                y = self.draw_services(y, ix, ex, svc, poller, side, robot,
+                                       tel['rates'] if tel else None,
+                                       sel['name'] if sel else None,
+                                       idx == self.focus)
+            if self.nlog and not self.logview:
+                sep(y)
+                y += 1
+                tail = 3 if self.show_battery else 0     # status box below
+                nrows = max(self.nlog, y0 + height - 1 - tail - y)  # pad
+                self.draw_log(y, ix, ex, robot, side, nrows,
+                              sel['unit'].upper() if sel else '')
+                y += nrows
+
+        while y < y0 + height - 1 - (3 if self.show_battery else 0):
+            side(y)                      # pad to the common panel height
+            y += 1
+        if self.show_battery:
+            sep(y)
+            y += 1
+            y = self.draw_status(y, ix, ex, robot, tel, side)
+        self.put(y, x0, '└' + '─' * (pw - 2) + '┘', frame)
+
+    # HOST, PING and LOAD share one grid of 10-wide boxes so everything lines
+    # up:  label 0..6 | value 7..16 | 17..26 | 27..36 | 37..46 | graph 47..
+    GRID = (7, 17, 27, 37)
+    GRAPH_COL = 47
+
+    @staticmethod
+    def num5(v):
+        """number in exactly 5 characters"""
+        return f'{v:5.2f}' if v < 100 else f'{v:5.1f}' if v < 1000 \
+            else f'{min(v, 99999):5.0f}'
+
+    def grid_line(self, y, ix, ex, label, value, cols):
+        """label, value (text, attr) and three (label, text, attr) columns"""
+        self.put(y, ix, label, self.DIM, ex)
+        self.put(y, ix + self.GRID[0], value[0], value[1],
+                 min(ex, ix + self.GRID[1] - 1))
+        for k, (lab, txt, attr) in enumerate(cols):
+            x = ix + self.GRID[k + 1]
+            self.segs(y, x, [(f'{lab:<4}', self.DIM), (txt, attr)],
+                      min(ex, x + 9))
+
+    def slots(self, robot, ncells):
+        """-> (slot seconds, slot numbers on screen, oldest first). Slots are
+        counted from a common zero, so every graph gets the same columns;
+        they start at the left edge and scroll once the line is full."""
+        dt = float(robot['poll'])
+        now = int(time.monotonic() // dt)
+        first = max(int(self.t0 // dt), now - max(1, ncells) + 1)
+        return dt, range(first, now + 1)
+
+    def poll_cells(self, robot, ncells, samples, scale):
+        """poll history -> one cell per slot: value, 'X' (no reading) or
+        None (nothing yet). A slot the poll missed (ssh was slow) repeats
+        the slot before it, for up to two slots."""
+        dt, ks = self.slots(robot, ncells)
+        last = {}
+        # list() copies the deque in one step; a Python loop over the deque
+        # itself breaks when the poll thread appends meanwhile
+        for t, v in list(samples):
+            last[int(t // dt)] = v            # newest sample in each slot
+        cells = []
+        for k in ks:
+            for back in (0, 1, 2):
+                if k - back in last:
+                    v = last[k - back]
+                    cells.append('X' if v is None else scale(v))
+                    break
+            else:
+                cells.append(None)
+        return cells
+
+    def spark(self, y, x, ex, cells, top):
+        """one bar per slot, newest on the right. A cell is a value, or
+        (value, attr), 'X' for a red x, or None for a gap."""
+        cells = cells[-max(0, ex - x):] if ex > x else []
+        for c in cells:
+            if c is None:
+                x = self.put(y, x, ' ', 0, ex)
+            elif c == 'X':
+                x = self.put(y, x, '×', self.RED, ex)
+            else:
+                v, attr = c if isinstance(c, tuple) else (c, self.CYN)
+                ch = SPARK[max(1, min(8, round(v / top * 8)))]
+                x = self.put(y, x, ch, attr, ex)
+
+    def draw_program(self, y, ix, ex, tel):
+        """State text the running program latches, e.g.
+        'follow FOLLOW speed=normal target=0 seen'"""
+        text = tel.get('program') if tel else None
+        self.put(y, ix, 'PROGRAM', self.DIM, ex)
+        if not text:
+            self.put(y, ix + 8, '-', self.DIM, ex)
+            return
+        parts = []
+        for k, tok in enumerate(text.split()):
+            up = tok.upper()
+            if k == 0:
+                attr = self.WHT                       # program name
+            elif k == 1:                              # mode
+                attr = (self.DIM if up == 'IDLE' else
+                        self.AMB if up in ('STOPPING', 'ESTOP') else self.GRN_B)
+            elif up == 'LOST':
+                attr = self.AMB
+            else:
+                attr = self.GRN
+            parts += [(up, attr), (' ', 0)]
+        self.segs(y, ix + 8, parts, ex)
+
+    def draw_wifi(self, y, ix, ex, poller):
+        """wifi signal (dBm), tx bitrate (Mbit/s), weakest signal seen"""
+        res = poller.result if poller else None
+        sig = res.get('wifi') if res and not res.get('error') else None
+        if sig is None:
+            self.grid_line(y, ix, ex, 'WIFI', ('  - DBM', self.DIM), [])
+            return
+        rate = res.get('rate')
+        hist = [v for _, v in list(poller.wifis) if v is not None]
+        self.grid_line(y, ix, ex, 'WIFI', (f'{sig:4d} DBM', self.GRN_B), [
+            ('RATE', f'{rate:5.0f}' if rate else '    -',
+             self.GRN if rate else self.DIM),
+            ('MIN', f'{min(hist):5d}', self.GRN)])
+        # signal history: -90 dBm empty .. -30 dBm full
+        n = ex - ix - self.GRAPH_COL
+        self.spark(y, ix + self.GRAPH_COL, ex, self.poll_cells(
+            poller.robot, n, poller.wifis,
+            lambda v: max(0.5, min(60.0, v + 90.0))), 60.0)
+
+    def draw_temp(self, y, ix, ex, poller):
+        """CPU temperature, Raspberry Pi throttle flags, hottest seen"""
+        res = poller.result if poller else None
+        if not res or res.get('error'):
+            self.grid_line(y, ix, ex, 'TEMP', ('--.- C', self.DIM), [])
+            return
+        temp = res.get('temp')
+        txt, now = throttle_text(res.get('throttled'))
+        hist = [v for _, v in list(poller.temps) if v is not None]
+        self.grid_line(y, ix, ex, 'TEMP',
+                       (f'{temp:4.1f} C', self.GRN_B) if temp is not None
+                       else ('--.- C', self.DIM), [
+            ('THR', f'{txt:>5}',
+             self.AMB if now else self.GRN if txt == 'OK' else self.DIM),
+            ('MAX', f'{max(hist):5.1f}' if hist else '    -',
+             self.GRN if hist else self.DIM)])
+        # temperature history: 20 C empty .. 85 C full (Pi limit is 85 C)
+        n = ex - ix - self.GRAPH_COL
+        self.spark(y, ix + self.GRAPH_COL, ex, self.poll_cells(
+            poller.robot, n, poller.temps,
+            lambda v: max(0.5, min(65.0, v - 20.0))), 65.0)
+
+    def draw_load(self, y, ix, ex, poller):
+        res = poller.result if poller else None
+        if not res or not res.get('load'):
+            self.grid_line(y, ix, ex, 'LOAD', ('-.--', self.DIM), [])
+            return
+        l1, l5, l15 = res['load']
+        ncpu = res.get('ncpu')
+        self.grid_line(y, ix, ex, 'LOAD', (self.num5(l1), self.GRN_B), [
+            ('5M', self.num5(l5), self.GRN),
+            ('15M', self.num5(l15), self.GRN),
+            ('CPUS', f'{ncpu:>3d}' if ncpu else '  -', self.GRN)])
+        # 1-minute load history, one bar per poll; full bar = all cores busy
+        n = ex - ix - self.GRAPH_COL
+        cells = self.poll_cells(poller.robot, n, poller.loads,
+                                lambda v: v)
+        top = max([c for c in cells if isinstance(c, float)]
+                  + [float(ncpu or 1)])
+        self.spark(y, ix + self.GRAPH_COL, ex, cells, top)
+
+    def draw_ping(self, y, ix, ex, robot):
+        pm = self.pingers.get(robot['name'])
+        timed = list(pm.samples) if pm else []
+        samples = [v for _, v in timed]
+        if not samples:
+            self.grid_line(y, ix, ex, 'PING', ('--.-- MS', self.DIM), [])
+            return
+        cur = samples[-1]
+        recent = samples[-30:]
+        ok = [x for x in recent if x is not None]
+        loss = 100.0 * (len(recent) - len(ok)) / len(recent)
+        if cur is None:
+            value = ('NO REPLY', self.LAMP[NOGO] if self.blink() else self.RED)
+        else:
+            value = (f'{self.num5(cur)} MS', self.LVL[ping_level(robot, cur)])
+        lattr = self.RED if loss >= 20 else self.AMB if loss > 0 else self.GRN
+        cols = []
+        if ok:
+            cols += [('AVG', self.num5(sum(ok) / len(ok)), self.GRN),
+                     ('MAX', self.num5(max(ok)), self.GRN)]
+        else:
+            cols += [('AVG', '  -  ', self.DIM), ('MAX', '  -  ', self.DIM)]
+        cols.append(('LOSS', f'{loss:3.0f}%', lattr))
+        self.grid_line(y, ix, ex, 'PING', value, cols)
+        # one bar per slot like the other graphs: the slowest reply in it,
+        # orange when some pings in it were lost, x when all were
+        dt, ks = self.slots(robot, ex - ix - self.GRAPH_COL)
+        per = {}
+        for t, v in timed:
+            per.setdefault(int(t // dt), []).append(v)
+        cells = []
+        for k in ks:
+            vals = per.get(k)
+            if not vals:
+                cells.append(None)
+                continue
+            good = [v for v in vals if v is not None]
+            if not good:
+                cells.append('X')
+            else:
+                cells.append((max(good), self.AMB if len(good) < len(vals)
+                              else self.CYN))
+        top = max([c[0] for c in cells if isinstance(c, tuple)] + [1.0])
+        self.spark(y, ix + self.GRAPH_COL, ex, cells, top)
+
+    def draw_power(self, y, ix, ex, iw, ch, robot, tel, tb, side, sep):
+        last = tel['last'] if tel else None
+        los = (tel is not None and (last is None
+                                    or tel['age'] > float(robot['los'])))
+
+        # readout on the same grid as HOST / PING / LOAD:
+        #   STATUS | volts @7 | amps @17 | LINK @27 | PHASE @47 | CMD_TIMEOUT
+        side(y)
+        if tel is None:
+            self.put(y, ix, f'TELEMETRY UNAVAILABLE: {self.ros_error}'.upper(),
+                     self.RED, ex)
+        else:
+            g = self.GRID
+            val = self.DIM if los or not last else self.GRN_B
+            if last:
+                v, i, ph, tmo = last[1], last[2], last[6], last[3] & CMD_TIMEOUT
+                volts, amps, phase = f'{v:5.2f} V', f'{i:5.3f} A', f'{ph:+05d}'
+            else:
+                volts, amps, phase, tmo = '--.-- V', '-.--- A', '-----', False
+            self.put(y, ix, 'STATUS', self.DIM, ex)
+            self.put(y, ix + g[0], volts, val, ex)
+            self.put(y, ix + g[1], amps, val, ex)
+            if los and tel['since_start'] >= float(robot['los']):
+                link = (' LOS ', self.LAMP[NOGO] if self.blink() else self.RED)
+            elif los:
+                link = ('ACQ', self.AMB)
+            else:
+                hz = tel['hz']
+                link = (f'{hz:4.1f} HZ' if hz else '--.- HZ', self.GRN_B)
+            self.segs(y, ix + g[2], [('LINK ', self.DIM), link], ex)
+            self.segs(y, ix + self.GRAPH_COL, [('PHASE ', self.DIM),
+                                              (phase, val)], ex)
+            lamp = 'CMD_TIMEOUT'
+            self.put(y, ex - len(lamp), lamp,
+                     self.YEL if tmo and not los else self.DIM, ex)
+        y += 1
+        if not self.volts_on:                # short screen: readout only
+            return y
+
+        # strip chart
+        sep(y)
+        y += 1
+        gutter = 7
+        cw = max(4, iw - gutter)
+        chart = None
+        if tel and tel['buckets']:
+            chart = build_chart(robot, tel['buckets'], time.monotonic(), tb,
+                                cw, ch, self.amp_rows)
+        for r in range(ch):
+            side(y + r)
+            if chart:
+                if r == 0:
+                    lab = f'{chart["hi"]:6.2f}┤'
+                elif r == ch - 1:
+                    lab = f'{chart["lo"]:6.2f}┤'
+                elif r == ch // 2 and ch >= 4:
+                    lab = f'{(chart["hi"] + chart["lo"]) / 2:6.2f}┤'
+                else:
+                    lab = '      │'
+                self.put(y + r, ix, lab, self.DIM, ex)
+                x = ix + gutter
+                for char, lv in chart['rows'][r]:
+                    x = self.put(y + r, x, char, self.LVL[lv], ex)
+            else:
+                self.put(y + r, ix, '      │', self.DIM, ex)
+                if r == ch // 2:
+                    self.put(y + r, ix + gutter + max(0, cw // 2 - 8),
+                             'AWAITING DATA', self.DIM, ex)
+        y += ch
+        # (no time axis row: the footer shows the time base, newest is right)
+        if not self.amps_on:
+            return y
+
+        # current graph: its own section, plain line graph
+        sep(y)
+        y += 1
+        line = chart['amps_line'] if chart else None
+        arows = self.amp_rows
+        for r in range(arows):
+            side(y + r)
+            if line and r == 0:
+                lab = f'{line["hi"]:5.2f}A┤'
+            elif line and r == arows - 1:
+                lab = f'{line["lo"]:5.2f}A┤'
+            elif line and r == arows // 2 and arows >= 4:
+                lab = f'{(line["hi"] + line["lo"]) / 2:5.2f}A┤'
+            else:
+                lab = '      │'
+            self.put(y + r, ix, lab, self.DIM, ex)
+            if line:
+                self.put(y + r, ix + gutter, line['rows'][r], self.CYN, ex)
+        y += arows
+
+        return y
+
+    def draw_status(self, y, ix, ex, robot, tel, side):
+        # status bytes, decoded as annunciator lamps
+        last = tel['last'] if tel else None
+        los = (tel is not None and (last is None
+                                    or tel['age'] > float(robot['los'])))
+        rows = status_rows(*last[3:5]) if last else [
+            (lab, None, [], [(n, False, sev) for _, n, sev in tbl])
+            for lab, tbl in (
+                ('PWR_STATUS', [(0, 'POWER', INFO)] + PWR_LAMPS),
+                ('MTR_STATUS', MOT_LAMPS + [(0, 'R_FWD', INFO),
+                                            (0, 'L_FWD', INFO),
+                                            (0, 'DRIVE_-', INFO)]))]
+        for ri, (label, val, info, lamps) in enumerate(rows):
+            side(y)
+            parts = [(f'{label} ', self.DIM),
+                     (f'{val:03d}' if val is not None else '---',
+                      self.GRN_B if val is not None and not los else self.DIM),
+                     (' ', 0)]
+            # lamps first so they line up in columns across rows
+            box = {INFO: self.LAMP[GO], WARN: self.LAMP[CAUTION],
+                   STOP: self.LAMP[NOGO]}
+            for k, (name, lit, sev) in enumerate(lamps):
+                attr = box[sev] if lit and not los and val is not None \
+                    else self.DIM
+                parts += [(' ', 0)] if k else []
+                parts += [(f'{name:^{LAMP_W}}', attr)]
+            for t in info:
+                parts += [('  ', 0), (t, self.GRN)]
+            self.segs(y, ix, parts, ex)
+            y += 1
+        return y
+
+    def draw_log(self, y, ix, ex, robot, side, nrows, title):
+        lv_attr = {'E': self.RED, 'F': self.RED, 'W': self.AMB,
+                   'I': self.GRN, 'D': self.DIM}
+        for r in range(nrows):
+            side(y + r)
+        # service name on its own line, under the divider
+        self.put(y, ix, title, self.WHT, ex)
+        y += 1
+        nrows -= 1
+        lines = self.logs[robot['name']].tail(nrows)
+        if not lines:
+            self.put(y, ix, 'AWAITING LOG...', self.DIM, ex)
+            return
+        # newest at the bottom
+        top = y + nrows - len(lines)
+        for k, (hms, lv, text) in enumerate(lines):
+            self.segs(top + k, ix, [
+                (hms, self.DIM), (' ', 0), (lv, lv_attr.get(lv, self.GRN)),
+                (' ', 0), (text, lv_attr.get(lv, self.GRN) if lv != 'I'
+                           else self.GRN)], ex)
+
+    def draw_logview(self, y, ix, ex, robot, side, nrows, sel, rates):
+        """The selected service's journal in place of the service list:
+        a title line, then wrapped lines, newest at the bottom."""
+        lv_attr = {'E': self.RED, 'F': self.RED, 'W': self.AMB,
+                   'I': self.GRN, 'D': self.DIM}
+        for r in range(nrows):
+            side(y + r)
+        health = service_health(robot, sel, rates)
+        if health:
+            word, lvl = health[0], health[1]
+        else:
+            word = sel['state'].upper()
+            lvl = 0 if sel['state'] == 'active' else 2 \
+                if sel['state'] == 'failed' else 1
+        title = [(sel['unit'].upper(), self.WHT), ('   ', 0),
+                 (word, (self.GRN_B, self.AMB, self.RED)[lvl])]
+        body = nrows - 1
+        self.logpage = max(1, body)
+        # wrap: 'HH:MM:SS L ' then the text, continuation lines indented
+        pre = 11
+        tw = max(10, ex - ix - pre)
+        rows = []
+        for hms, lv, text in self.logs[robot['name']].tail(10 ** 6):
+            attr = lv_attr.get(lv, self.GRN)
+            chunks = [text[i:i + tw] for i in range(0, len(text), tw)] or ['']
+            for n, chunk in enumerate(chunks):
+                rows.append(((f'{hms} ', self.DIM), (lv, attr), (' ', 0),
+                             (chunk, attr)) if n == 0 else
+                            ((' ' * pre, 0), (chunk, attr)))
+        if self.logscroll:               # scrolled up: new lines must not
+            self.logscroll += max(0, len(rows) - self.logrows)   # move it
+        self.logrows = len(rows)
+        top = max(0, len(rows) - body)
+        self.logscroll = min(self.logscroll, top)
+        start = top - self.logscroll
+        shown = rows[start:start + body]
+        if self.logscroll:
+            title += [('   ', 0), (f'▲ {self.logscroll} LINES UP', self.AMB)]
+        else:
+            title += [('   ', 0), ('FOLLOWING', self.DIM)]
+        self.segs(y, ix, title, ex)
+        y += 1
+        if not rows:
+            self.put(y, ix, 'AWAITING LOG...', self.DIM, ex)
+            return
+        for k, row in enumerate(shown):
+            self.segs(y + body - len(shown) + k, ix, list(row), ex)
+
+    HEART = '\u2665'               # ♥ (in every monospace font, ssh-safe)
+
+    def antenna(self, y, ex, poller, svc):
+        """The robot's heartbeat at the right of the SERVICE header: a red ♥,
+        beating while a service poll is on the air, and a dim grey one that
+        stops beating when the last poll got no answer (ssh failed)."""
+        if svc is not None and svc.get('error') and not poller.busy:
+            self.put(y, ex - 1, self.HEART,
+                     self.c.color_pair(4) | self.c.A_DIM, ex)
+        elif not poller.busy or self.blink():
+            self.put(y, ex - 1, self.HEART, self.RED, ex)
+
+    def draw_services(self, y, ix, ex, svc, poller, side, robot, rates,
+                      selected=None, focused=False):
+        side(y)
+        hdr = (f'  {"SERVICE":<12} {"ENABLED":<9} {"STATUS":<9} '
+               f'{"HEALTH":<9} SINCE')
+        self.put(y, ix, hdr, self.WHT, ex)
+        if poller:
+            self.antenna(y, ex, poller, svc)
+        y += 1
+        if svc is None:
+            side(y)
+            self.put(y, ix, '  ESTABLISHING LINK...', self.AMB, ex)
+            return y + 1
+        if svc['error']:
+            side(y)
+            self.put(y, ix, f'  NO LINK: {svc["error"]}', self.RED, ex)
+            return y + 1
+        if not svc['services']:
+            side(y)
+            self.put(y, ix, '  NO *_UPSTART.D SERVICES', self.DIM, ex)
+            return y + 1
+
+        def word_attr(wd):
+            if wd in ('enabled', 'active'):
+                return self.GRN_B
+            if wd in ('failed', 'missing'):
+                return self.RED
+            if wd in ('activating', 'deactivating', 'reloading'):
+                return self.AMB
+            return self.DIM
+
+        lvl_attr = [self.GRN_B, self.AMB, self.RED]
+        for s in svc['services']:
+            side(y)
+            st = s['state']
+            health = service_health(robot, s, rates)
+            if health:                       # checked: RUNNING/DEGRADED/DEAD
+                word, lvl, htext, reason = health
+                blink_off = lvl == 2 and not self.blink()
+                lamp = ('●', self.DIM if blink_off else lvl_attr[lvl])
+                status = (f'{word:<9} ', lvl_attr[lvl])
+            else:
+                word, lvl, htext, reason = st.upper(), 0, '-', ''
+                if st == 'active':
+                    lamp = ('●', self.GRN_B)
+                elif st == 'failed':
+                    lamp = ('●', self.RED if self.blink() else self.DIM)
+                elif st in ('activating', 'deactivating', 'reloading'):
+                    lamp = ('●', self.AMB)
+                else:
+                    lamp = ('○', self.DIM)
+                status = (f'{word:<9} ', word_attr(st))
+            if htext in ('-', '...'):
+                hz_part = (f'{htext:<9} ', self.DIM)
+            elif htext == 'NO REPLY':
+                hz_part = (f'{htext:<9} ', self.AMB)
+            else:
+                hz_part = (f'{htext:<9} ', lvl_attr[lvl])
+            on = st == 'active'
+            if s['name'] == selected:
+                name_attr = self.LAMP[GO] if focused else \
+                    self.GRN_B | self.c.A_REVERSE | self.c.A_DIM
+            else:
+                name_attr = self.GRN_B if on else self.DIM
+            self.segs(y, ix, [
+                lamp, (' ', 0),
+                (f'{s["name"].upper():<12}', name_attr), (' ', 0),
+                (f'{s["enabled"].upper():<9} ', word_attr(s['enabled'])),
+                status, hz_part,
+                (reason, lvl_attr[lvl]) if reason else
+                (s['since'], self.GRN if on else self.DIM)], ex)
+            y += 1
+        return y
+
+
+def single_instance(name):
+    """Hold an exclusive lock for the life of the process, so a forgotten
+    second `capcom` for the same robot (another terminal, a tmux window)
+    refuses to start. Different robots can run side by side.
+    The kernel drops the lock when the process ends, even on a crash."""
+    import fcntl
+    run = os.environ.get('XDG_RUNTIME_DIR') or os.path.expanduser('~/.cache')
+    os.makedirs(run, exist_ok=True)
+    path = os.path.join(run, f'capcom.{name}.lock')
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        pid = os.read(fd, 32).decode(errors='replace').strip() or '?'
+        sys.exit(f'capcom: already running for {name} (pid {pid}); '
+                 f'quit it with Q, or: kill {pid}')
+    os.ftruncate(fd, 0)
+    os.write(fd, f'{os.getpid()}\n'.encode())
+    return fd                            # keep open: closing drops the lock
+
+
+def run_live(robots, defaults, ros_ok, no_services, no_battery):
+    import curses
+    import locale
+    locale.setlocale(locale.LC_ALL, '')
+
+    bus, ros_error = None, None
+    if not no_battery:
+        if not ros_ok:
+            ros_error = 'rclpy/rosrider_interfaces not importable'
+        else:
+            try:
+                bus = RosBus(robots, int(defaults['history']))
+            except Exception as e:  # noqa: BLE001
+                ros_error = f'ROS init failed: {e}'
+    pollers = {} if no_services else {r['name']: ServicePoller(r)
+                                      for r in robots}
+    pingers = {r['name']: PingMonitor(r) for r in robots}
+    logs = {r['name']: LogStream(r) for r in robots}
+    try:
+        curses.wrapper(lambda scr: MissionControl(
+            scr, robots, defaults, bus, pollers, pingers, logs, ros_error,
+            not no_services, not no_battery).run())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for p in pollers.values():
+            p.stop.set()
+            p.kick.set()
+        for p in pingers.values():
+            p.stop.set()
+        for lg in logs.values():
+            lg.close()
+        if bus:
+            bus.close()
+
+
+# --------------------------------------------------------------------------- #
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('-c', '--config',
+                    help='config file (default: ~/.config/capcom.yaml, else '
+                         'capcom.yaml next to the program)')
+    ap.add_argument('name', nargs='?', metavar='ROBOT',
+                    help='robot to monitor (default: the first in the config)')
+    ap.add_argument('-r', '--robot', dest='robot_opt', metavar='ROBOT',
+                    help='same as the ROBOT argument')
+    ap.add_argument('-1', '--once', action='store_true',
+                    help='print one report and exit')
+    ap.add_argument('-t', '--timebase', type=int,
+                    help='chart width in seconds (default from config)')
+    ap.add_argument('-l', '--log', metavar='SERVICE',
+                    help='service whose log is shown (default rosrider); '
+                         'with --once, prints its last lines')
+    ap.add_argument('-n', '--lines', type=int, default=15,
+                    help='log lines printed with --once --log (default 15)')
+    ap.add_argument('--no-beep', action='store_true',
+                    help='no beep when a robot goes to CAUTION / NO GO')
+    ap.add_argument('--no-services', action='store_true')
+    ap.add_argument('--no-battery', action='store_true')
+    args = ap.parse_args()
+
+    if args.config is None:
+        args.config = next((p for p in CONFIGS if os.path.exists(p)), None)
+        if args.config is None:
+            sys.exit('capcom: no config: ' + ', '.join(CONFIGS))
+    if not os.path.exists(args.config):
+        sys.exit(f'capcom: config not found: {args.config}')
+    defaults, robots = load_config(args.config)
+    # one robot per run: run another `capcom NAME` for another robot
+    if not robots:
+        sys.exit(f'capcom: no robots in {args.config}')
+    want = args.name or args.robot_opt
+    if args.name and args.robot_opt and args.name != args.robot_opt:
+        sys.exit('capcom: give one robot')
+    byname = {r['name']: r for r in robots}
+    if want and want not in byname:
+        sys.exit(f'capcom: no robot named {want} (have: {", ".join(byname)})')
+    robots = [byname[want] if want else robots[0]]
+    if args.timebase:
+        defaults['timebase'] = args.timebase
+    if args.no_beep:
+        defaults['beep'] = False
+    if args.log:
+        for r in robots:
+            r['log_service'] = args.log.removesuffix('_upstart')
+
+    ros_ok = True
+    if not args.no_battery:
+        ros_ok = ensure_ros(defaults.get('ros_setup', DEFAULT_ROS_SETUP))
+
+    once = args.once or not sys.stdout.isatty()
+    if once:
+        run_once(robots, defaults, ros_ok, args.no_services, args.no_battery,
+                 args.lines if args.log else 0)
+    else:
+        lock = single_instance(robots[0]['name'])  # noqa: F841 (held)
+        run_live(robots, defaults, ros_ok, args.no_services, args.no_battery)
+
+
+if __name__ == '__main__':
+    main()

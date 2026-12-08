@@ -1,0 +1,187 @@
+# The screen
+
+![capcom](img/capcom.png)
+
+The screen has a header bar, one panel for the robot, and a footer. The
+footer is always the bottom row, however small the terminal; see
+[Short screens](#short-screens).
+
+## Header bar
+
+| | |
+|---|---|
+| `MET 000:12:34` | Mission elapsed time: how long this `capcom` has been running |
+| `GMT 342:12:45:49` | UTC as day of year : hours : minutes : seconds |
+
+## Panel title
+
+`┤ CARETTA ├` on the left, and the robot's state lamp on the right:
+
+| Lamp | Meaning |
+|---|---|
+| `GO` (green) | Nothing wrong |
+| `CAUTION` (orange) | Something needs attention, the robot still works |
+| `NO GO` (red, blinking) | Something is broken or the robot can't be reached |
+| `ACQ` (orange) | Starting up: no service poll or telemetry yet |
+
+See [What sets CAUTION and NO GO](#what-sets-caution-and-no-go).
+
+## Rows
+
+**HOST / DOMAIN / UP / MODEL:** the ssh host, `ROS_DOMAIN_ID`, robot uptime
+(from `/proc/uptime`) and `model` from the config.
+
+**PING:** latest round trip, average and maximum of the last 30 pings, and
+loss over the last 30. The value turns orange above `ping_warn` and red above
+`ping_bad`; `NO REPLY` blinks red when the last ping got no answer. LOSS is
+orange above 0 % and red from 20 %.
+
+**WIFI:** signal in dBm, transmit bitrate in Mbit/s, and the weakest signal
+seen this run (`MIN`). Read with `iw dev <if> link` on the robot.
+
+**LOAD:** 1, 5 and 15 minute load average and the number of CPUs.
+
+**TEMP:** CPU temperature, Raspberry Pi throttle state (`THR`) and the
+hottest temperature seen this run (`MAX`). `THR` shows the first flag that is
+active now in orange (`UV` under-voltage, `THROT` throttled, `CAP` frequency
+capped, `HOT` soft temperature limit), or the first one that happened since
+boot in brackets, dim (`(UV)`, `(TH)`, `(CP)`, `(HT)`), or `OK`.
+
+**STATUS:** from `rosrider_interfaces/Diagnostics`: bus voltage, bus current,
+the message rate (`LINK`), and the board's phase error (`PHASE`). `LINK`
+shows `LOS` (loss of signal, blinking red) when no message came for `los`
+seconds, and `ACQ` before the first one. `CMD_TIMEOUT` on the right turns
+yellow (yellow text, no lamp box) when the board's command watchdog has
+fired, meaning no `cmd_vel` lately. That is normal for a robot standing
+still, so it is a notice, not an alarm: no CAUTION, no beep.
+
+**PROGRAM** (only with `program_topic`): the state string the robot's
+current program latches, for example `FOLLOW FOLLOW SPEED=NORMAL TARGET=0
+SEEN`. The first word is the program, the second its mode; `IDLE` is dim,
+`STOPPING` / `ESTOP` and `LOST` are orange.
+
+### Sparklines
+
+PING, WIFI, LOAD and TEMP each have a bar graph to the right. All four are
+the same length and share one time base: one bar per service poll (`poll`,
+5 s by default), the newest on the right, so bars in the same column are the
+same moment.
+
+| Graph | Bar height |
+|---|---|
+| PING | The slowest reply in that 5 s; orange if some pings in it were lost, `×` if all were |
+| WIFI | −90 dBm empty to −30 dBm full |
+| LOAD | 1 minute load; full is all cores busy (or the highest load shown) |
+| TEMP | 20 °C empty to 85 °C full (the Pi's limit) |
+
+A poll that took too long leaves a gap; a gap of one or two bars is filled
+with the previous value.
+
+## Charts
+
+**Volts:** a strip chart of the bus voltage, scaled to the range on screen,
+drawn with small dots (`˙` `·` `.`: one point per column, three heights per
+row), or braille with `chart: braille`. Newest on the right; the chart
+spans the time base shown in the footer: 1, 5, 10, 30 or 60 minutes
+(`+` / `-`).
+
+**Amps:** the bus current below it, over the same time and the same height:
+the two charts share their rows equally.
+
+`AWAITING DATA` shows until the first telemetry arrives.
+
+## Services
+
+Every `*_upstart` systemd service on the robot (found under `ros_dir`),
+sorted by name:
+
+| Column | |
+|---|---|
+| `●` / `○` | Running / not running. Colour follows the health |
+| SERVICE | Name without `_upstart`. The selected one is highlighted |
+| ENABLED | `ENABLED`, `DISABLED`, ... (`MISSING` in red) |
+| STATUS | systemd state, or for checked services `RUNNING`, `DEGRADED`, `DEAD` |
+| HEALTH | Measured rate (`10.0 HZ`), `READY` / `NO REPLY` for a node check, `...` while measuring, `-` with no check |
+| SINCE | When the service started, or the reason it is DEGRADED / DEAD |
+
+The heart `♥` at the right of the header is the robot's heartbeat: red and
+steady while idle, beating (blinking) while a service poll is on the air,
+and dim grey, not beating, when the last poll got no answer. It is a plain
+card-suit character, in every monospace font, so it works over ssh too.
+`ESTABLISHING LINK...` shows before the first poll, `NO LINK: <ssh error>`
+when ssh fails.
+
+The health checks are set per service in the config: see
+[configuration.md](configuration.md#service-health-checks).
+
+## Log
+
+Below the services, the last lines of the selected service's journal, live
+(`journalctl -f` over ssh). Press `⏎` to show the log full height in place
+of the service list: see [operating.md](operating.md#log-view).
+
+## Annunciator lamps
+
+The ROSRider board's status bytes, as lamps:
+
+| Row | Lamp | Colour when lit |
+|---|---|---|
+| `PWR_STATUS` | `POWER` | always lit: green = power good, red = POWER ALERT |
+| | `R_AMP` `L_AMP` `M_AMP` | red: right / left / main over-current |
+| | `V_HIGH` `V_LOW` | red: bus voltage too high / too low |
+| | `AUX` | green: auxiliary power on |
+| `MTR_STATUS` | `FLT_R` `FLT_L` | orange: right / left motor driver fault (shown only, no alarm) |
+| | `MODE1` `MODE2` | green: driver mode bits |
+| | `R_FWD`/`R_REV`, `L_FWD`/`L_REV` | always lit: wheel direction |
+| | `DRIVE_n` | always lit: drive mode |
+
+The number after the row name is the byte as received. Fault bits are latched
+by the board's firmware, so a lamp stays lit until the board clears it.
+
+## Footer
+
+Keys on the left, the master alarm on the right:
+
+| Lamp | |
+|---|---|
+| `ALL SYSTEMS GO` | No caution or warning |
+| `CAUTION` (orange) | At least one caution |
+| `WARNING` (red, blinking) | At least one warning |
+| `ACQUIRING` | Starting up |
+
+CAUTION and WARNING can be lit together. Messages (`RESTART NAV2_UPSTART ON CARETTA: DONE`,
+errors) show in place of the keys for a few seconds.
+
+## What sets CAUTION and NO GO
+
+**WARNING → NO GO:**
+
+- ssh to the robot fails (`NO LINK`)
+- a service is `failed`
+- a checked service is `DEAD` (a required process is missing)
+- no diagnostics for `los` seconds (`LOS`)
+- a red PWR lamp: POWER ALERT, R_AMP, L_AMP, M_AMP, V_HIGH, V_LOW
+
+**CAUTION:**
+
+- an enabled service is not running
+- a checked service is `DEGRADED` (topic too slow or silent, node not
+  answering)
+- the Pi is under-voltage, throttled, capped or hot right now
+
+`FLT_R` and `FLT_L` light orange but raise no alarm and no beep.
+
+When the robot gets worse it beeps: once for CAUTION, three times for NO GO,
+at most once every 10 s for the same state. Getting better is silent, and so
+is the first state after start. `--no-beep` or `beep: false` turns it off.
+
+## Short screens
+
+When the terminal is too short, capcom drops in this order:
+
+1. the log section,
+2. the amps chart,
+3. the volts chart,
+4. rows from the end of the service list.
+
+The PWR and MTR lamp rows, the panel border and the footer always stay.

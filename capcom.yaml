@@ -1,0 +1,86 @@
+# capcom - robots config. capcom reads this file (next to the program) unless
+# ~/.config/capcom.yaml exists or -c FILE is given.
+#
+# Full reference: docs/configuration.md
+#
+# Per robot:
+#   name          label shown on screen, and the name you pass: capcom NAME
+#   host          ssh host (an alias from ~/.ssh/config is fine) used for
+#                 services, logs, gauges, and service / power commands
+#   domain_id     ROS_DOMAIN_ID the robot publishes on
+#   model         ROBOT_MODEL (shown in the header, informational)
+#   topic         rosrider diagnostics topic (default /rosrider/diagnostics)
+#   ping_host     optional: address to ping (default: what ssh resolves host to)
+#   program_topic optional: latched std_msgs/String with the running program's
+#                 state; shown on a PROGRAM line. Leave out if there is none.
+#   services      optional liveness check per service (name without _upstart):
+#                   procs:  processes that must be running in the unit
+#                           (executable name, or script name for python nodes)
+#                   topic:  a light topic the service publishes periodically,
+#                           or a list of them (the slowest one counts; an item
+#                           can be {topic: /tf, frame: <child frame>})
+#                   frame:  with topic /tf: count only messages carrying this
+#                           child frame (/tf is shared by several nodes)
+#                   min_hz: below this the service is DEGRADED (default: any)
+#                   node:   a node to ask (list_parameters, read-only) every
+#                           poll; HEALTH shows READY, or NO REPLY -> DEGRADED.
+#                           For nodes with no periodic topic of their own.
+#                 A missing process -> DEAD (NO GO), slow/silent topic ->
+#                 DEGRADED (CAUTION). Services without an entry show only
+#                 their systemd state.
+#
+# Any key under `defaults` can also be set per robot.
+
+defaults:
+  topic: /rosrider/diagnostics
+  ros_dir: /etc/ros/jazzy        # where *_upstart.d service dirs live on the robot
+  listen: 3.0                    # --once: max seconds to wait for first message
+  ssh_timeout: 5                 # seconds
+  poll: 5.0                      # seconds between service polls (one graph bar each)
+  los: 3.0                       # seconds without diagnostics -> LOS / NO GO
+  rate_window: 5.0               # seconds used to measure topic rates
+  timebase: 600                  # chart width in seconds (+/- keys: 1/5/10/30/60 min)
+  history: 3600                  # seconds of battery history kept
+  ping_interval: 1.0             # seconds between pings
+  ping_warn: 50.0                # ms: ping above this is amber
+  ping_bad: 200.0                # ms: ping above this (or lost) is red
+  log_service: rosrider          # service selected (and its log shown) at start
+  beep: true                     # beep when the robot goes to CAUTION / NO GO
+  chart: dots                    # volts/amps charts: dots (small) or braille (finer, big
+                                 # square dots in gnome-terminal)
+  # ROS setup files sourced when rclpy / rosrider_interfaces are not importable
+  # ros_setup: [/opt/ros/jazzy/setup.bash, ~/workspaces/rosrider_ws/install/setup.bash]
+
+robots:
+  # A Raspberry Pi 5 robot running nav2 and slam_toolbox
+  - name: caretta
+    host: next
+    domain_id: 2
+    model: caretta
+    services:
+      rosrider: {procs: [rosrider_node, twist_mux], node: /twist_mux, min_hz: 10,
+                 topic: [/rosrider/diagnostics, /odom, /joint_states]}
+      lidar:    {procs: [ldlidar_stl_ros2_node, static_transform_publisher], topic: /scan, min_hz: 5}
+      nav2:     {procs: [controller_server, smoother_server, planner_server, route_server,
+                         behavior_server, bt_navigator, waypoint_follower, velocity_smoother,
+                         collision_monitor, lifecycle_manager],
+                 topic: /local_costmap/published_footprint, min_hz: 2}
+      slam2:    {procs: [sync_slam_toolbox_node], node: /slam_toolbox}
+      state:    {procs: [robot_state_publisher], node: /robot_state_publisher}
+
+  # A Raspberry Pi 4 robot with a camera, AprilTag localization and programs
+  - name: duckiebot
+    host: duckiebot
+    domain_id: 1
+    model: duckiebot
+    program_topic: /program/state
+    services:
+      rosrider:     {procs: [rosrider_node, twist_mux], node: /twist_mux, min_hz: 5,
+                     topic: [/rosrider/diagnostics, /odom, /joint_states]}
+      cam:          {procs: [camera_node], topic: /camera/camera_info, min_hz: 5}
+      april:        {procs: [apriltag_node], topic: /detections, min_hz: 5}
+      localization: {procs: [apriltag_localization.py, ekf_node], topic: /odometry/filtered_local, min_hz: 10}
+      racetrack:    {procs: [racetrack.py], topic: /cmd_vel_stack, min_hz: 10}
+      commander:    {procs: [card_commander.py], node: /card_commander}
+      follow:       {procs: [follow.py], node: /follow}
+      state:        {procs: [robot_state_publisher], node: /robot_state_publisher}
