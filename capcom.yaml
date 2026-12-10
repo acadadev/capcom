@@ -79,8 +79,8 @@ robots:
                      topic: [/rosrider/diagnostics, /odom, /joint_states]}
       cam:          {procs: [camera_node], topic: /camera/camera_info, min_hz: 5}
       april:        {procs: [apriltag_node], topic: /detections, min_hz: 5}
-      localization: {procs: [carpet_localization.py], node: /carpet_localization}
-      loop:         {procs: [carpet_driver.py], node: /carpet_driver}
+      carpet_localization: {procs: [carpet_localization.py], node: /carpet_localization}
+      carpet_driver: {procs: [carpet_driver.py], node: /carpet_driver}
       commander:    {procs: [card_commander.py], node: /card_commander}
       follow:       {procs: [follow.py], node: /follow}
       state:        {procs: [robot_state_publisher], node: /robot_state_publisher}
