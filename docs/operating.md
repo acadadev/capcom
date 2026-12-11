@@ -3,14 +3,14 @@
 ## Starting
 
 ```bash
-capcom                  # the first robot in the config
+capcom                  # the robot $ROBOT_MODEL names, else the first in the config
 capcom duckiebot        # a robot by name
 capcom --robot duckiebot
 ```
 
 | Option | |
 |---|---|
-| `ROBOT`, `-r`, `--robot ROBOT` | Robot to watch (default: the first in the config) |
+| `ROBOT`, `-r`, `--robot ROBOT` | Robot to watch (default: the one whose name or model is `$ROBOT_MODEL`, else the first in the config) |
 | `-c`, `--config FILE` | Config file (default: see [configuration.md](configuration.md)) |
 | `-t`, `--timebase SEC` | Chart width in seconds (default from the config) |
 | `-l`, `--log SERVICE` | Service selected at start, whose log is shown (default `log_service`, `rosrider`) |
@@ -41,22 +41,23 @@ when capcom ends, even after a crash. `--once` takes no lock.
 |---|---|
 | `Q` | Quit. `Esc` does not quit |
 | `↑` `↓` (`k` `j`) | Select a service |
-| `⏎` | Log view for the selected service |
-| `+` `-` (`→` `←`) | Chart time base: 1, 5, 10, 30, 60 minutes |
+| `→` (`⏎`) | Log view for the selected service |
+| `+` `-` | Chart time base: 1, 5, 10, 30, 60 minutes |
 | `R` | Poll the robot now instead of waiting for the next poll |
+| `A` | All-services menu: restart or stop every running service |
 | `P` | Power menu |
 
 ## Log view
 
 ![log view](img/logview.png)
 
-`⏎` on a service shows its journal in place of the service list, using all
+`→` on a service shows its journal in place of the service list, using all
 the rows. The title shows the unit, its state, and `FOLLOWING` or
 `▲ n LINES UP`.
 
 | Key | |
 |---|---|
-| `Esc`, `⏎`, `Backspace` | Back to the service list |
+| `←` (`Esc`, `⏎`, `Backspace`) | Back to the service list |
 | `↑` `↓` | Scroll one line |
 | `PgUp` `PgDn` | Scroll one page |
 | `Home` (`g`) | Oldest line |
@@ -66,6 +67,7 @@ the rows. The title shows the unit, its state, and `FOLLOWING` or
 | `T` | `systemctl start` |
 | `E` | `systemctl enable` |
 | `D` | `systemctl disable` |
+| `A` | All-services menu |
 | `P` | Power menu |
 | `Q` | Quit |
 
@@ -75,6 +77,29 @@ service and watch it come back in its log. The footer shows the result
 right after.
 
 Lines are coloured by level: errors red, warnings orange, debug dim.
+
+## All-services menu
+
+`A` opens a menu in the footer for every service that is running right now
+(`CARETTA ALL 3 RUNNING`):
+
+| Key | |
+|---|---|
+| `R` | Restart all running services |
+| `S` | Stop all running services |
+| any other | Cancel |
+
+"Running" means systemd is running the service: active, starting
+(activating) or reloading, as of the last poll. Stopped and failed services
+are left alone, so `R` restarts what was up and doesn't start anything that
+was off on purpose. To bring stopped services back, use `T` on each in the
+log view.
+
+All the services go in one `systemctl restart` (or `stop`) call over one
+ssh connection, so systemd handles them together. The footer shows
+`RESTART 3 RUNNING SERVICES ON CARETTA...`, then `DONE` or the error, and the
+service list is polled again right after. With nothing running it says
+`NO RUNNING SERVICES` and sends nothing.
 
 ## Power menu
 
@@ -86,8 +111,14 @@ Lines are coloured by level: errors red, warnings orange, debug dim.
 | `P` | Power off the robot |
 | any other | Cancel |
 
-The command is sent at once. The robot runs it a second later so ssh can
-return cleanly; expect `LOS` and `NO LINK` until it is back.
+The robot first stops all its running services, waits until they are down
+(up to 45 seconds), and then reboots or powers off. The footer shows
+`STOPPING 5 SERVICES`, then `SERVICES STOPPED, SENT`. A service that can't be
+stopped doesn't hold it up: the footer lists it as `NOT STOPPED`, and the
+robot goes down anyway. The whole sequence runs on the robot, so it finishes
+even if the link drops. Expect `LOS` and `NO LINK` until it is back.
+
+Enabled services start again at the next boot.
 
 ## --once report
 

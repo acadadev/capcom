@@ -58,7 +58,8 @@ still, so it is a notice, not an alarm: no CAUTION, no beep.
 **PROGRAM** (only with `program_topic`): the state string the robot's
 current program latches, for example `FOLLOW FOLLOW SPEED=NORMAL TARGET=0
 SEEN`. The first word is the program, the second its mode; `IDLE` is dim,
-`STOPPING` / `ESTOP` and `LOST` are orange.
+`STOPPING` / `ESTOP` and `LOST` are orange. It shows `-` when
+nothing is publishing the topic: no program is running.
 
 ### Sparklines
 
@@ -101,7 +102,7 @@ sorted by name:
 | SERVICE | Name without `_upstart`. The selected one is highlighted |
 | ENABLED | `ENABLED`, `DISABLED`, ... (`MISSING` in red) |
 | STATUS | systemd state, or for checked services `RUNNING`, `DEGRADED`, `DEAD` |
-| HEALTH | Measured rate (`10.0 HZ`), `READY` / `NO REPLY` for a node check, `...` while measuring, `-` with no check |
+| HEALTH | Measured rate (`10.0 HZ`; grey `0.0 HZ` on a topic with `alarm: false`), `READY` / `NO REPLY` for a node check, `...` while measuring, `-` with no check |
 | SINCE | When the service started, or the reason it is DEGRADED / DEAD |
 
 The heart `♥` at the right of the header is the robot's heartbeat: red and
@@ -117,7 +118,7 @@ The health checks are set per service in the config: see
 ## Log
 
 Below the services, the last lines of the selected service's journal, live
-(`journalctl -f` over ssh). Press `⏎` to show the log full height in place
+(`journalctl -f` over ssh). Press `→` to show the log full height in place
 of the service list: see [operating.md](operating.md#log-view).
 
 ## Annunciator lamps

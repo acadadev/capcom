@@ -35,7 +35,9 @@ robots:
 | `program_topic` | Latched `std_msgs/String` with the running program's state, shown on a PROGRAM row |
 | `services` | Health checks per service |
 
-The first robot in the list is the one `capcom` watches with no argument.
+With no robot given, `capcom` watches the robot whose `name`, else
+`model`, matches the `ROBOT_MODEL` environment variable, which ROSRider
+setups usually export. Without a match it watches the first robot in the list.
 
 ## Defaults
 
@@ -72,6 +74,7 @@ services:
   lidar:    {procs: [ldlidar_stl_ros2_node], topic: /scan, min_hz: 5}
   slam2:    {procs: [sync_slam_toolbox_node], node: /slam_toolbox}
   base_tf:  {topic: {topic: /tf, frame: base_link}, min_hz: 20}
+  carpet_localization: {procs: [carpet_localization.py], topic: /carpet_pose, alarm: false}
 ```
 
 | Key | |
@@ -80,6 +83,7 @@ services:
 | `topic` | A topic the service publishes regularly, or a list of them. capcom subscribes and measures the rate; with a list, the slowest counts. Silent or below `min_hz` → `DEGRADED`, CAUTION |
 | `frame` | With `topic: /tf`: count only transforms with this child frame, since several nodes publish `/tf`. An item in a topic list can be `{topic: /tf, frame: odom}` |
 | `min_hz` | Lowest acceptable rate (default: any rate above zero) |
+| `alarm` | `false`: show the topic's rate in HEALTH but never raise an alarm on it; `0.0 HZ` shows grey. For topics that go quiet in normal use, like a localization fix with no tag in view. Processes and the `node` check still alarm |
 | `node` | A node that must answer. Every poll capcom calls its `list_parameters` service (read-only). HEALTH shows `READY`, or `NO REPLY` → `DEGRADED`. For nodes with no regular topic of their own |
 
 Pick light topics for rates: capcom subscribes with raw (unparsed) messages

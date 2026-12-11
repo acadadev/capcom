@@ -57,6 +57,10 @@ On the robot:
   Services that don't follow this are not shown; see
   [docs/robot-setup.md](docs/robot-setup.md#services)
 - `journalctl`, and `iw` for the Wi‑Fi gauge
+- Linger for the ssh user, if the ROS nodes run as that user:
+  `loginctl enable-linger <user>`. Without it, capcom's ssh logins can wipe
+  the nodes' shared memory (see
+  [docs/robot-setup.md](docs/robot-setup.md#linger))
 - Passwordless `sudo` for `systemctl`, `reboot` and `poweroff`, if you want
   the service and power commands (see [docs/robot-setup.md](docs/robot-setup.md))
 
@@ -93,7 +97,7 @@ from the clone: `./capcom`.
 ## Use
 
 ```bash
-capcom              # the first robot in the config
+capcom              # the robot $ROBOT_MODEL names, else the first in the config
 capcom duckiebot    # a robot by name (or --robot duckiebot)
 capcom -t 60        # start with a 1 minute chart
 capcom --once       # print one plain-text report and exit
@@ -107,12 +111,13 @@ window can't double the ssh polling.
 |---|---|
 | `Q` | Quit (ABORT) |
 | `↑` `↓` | Select a service |
-| `⏎` | Show the selected service's log in place of the list |
+| `→` | Show the selected service's log in place of the list |
 | `+` `-` | Chart time base: 1, 5, 10, 30, 60 minutes |
 | `R` | Poll the robot now (RECYCLE) |
-| `P` | Power menu, then `R` reboot or `P` power off |
+| `A` | All running services: then `R` restart all or `S` stop all |
+| `P` | Power menu, then `R` reboot or `P` power off; stops all services first |
 
-In the log view: `Esc` or `⏎` goes back, `↑` `↓` `PgUp` `PgDn` `Home` `End`
+In the log view: `←` goes back, `↑` `↓` `PgUp` `PgDn` `Home` `End`
 scroll, and `R` `S` `T` `E` `D` restart, stop, start, enable or disable the
 service at once.
 
