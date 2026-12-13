@@ -19,6 +19,8 @@ capcom --robot duckiebot
 | `--no-beep` | Never beep |
 | `--no-services` | Don't poll the robot over ssh |
 | `--no-battery` | Don't listen to ROS (no telemetry, charts or lamps) |
+| `--no-record` | Record nothing (see [recording.md](recording.md)) |
+| `-j`, `--journal [LEVEL]` | Also capture the robot's journal into the session: `warn` (default) or `all`. Loads the robot and the network |
 
 When stdout is not a terminal (piped, cron), capcom prints the `--once`
 report.
@@ -45,6 +47,7 @@ when capcom ends, even after a crash. `--once` takes no lock.
 | `+` `-` | Chart time base: 1, 5, 10, 30, 60 minutes |
 | `R` | Poll the robot now instead of waiting for the next poll |
 | `A` | All-services menu: restart or stop every running service |
+| `M` | Mark: a line in the event log and a snapshot folder (see [recording.md](recording.md#marks-m)) |
 | `P` | Power menu |
 
 ## Log view
@@ -68,6 +71,7 @@ the rows. The title shows the unit, its state, and `FOLLOWING` or
 | `E` | `systemctl enable` |
 | `D` | `systemctl disable` |
 | `A` | All-services menu |
+| `M` | Mark |
 | `P` | Power menu |
 | `Q` | Quit |
 

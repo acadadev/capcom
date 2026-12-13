@@ -14,6 +14,10 @@ Run one per terminal for several robots; a second `capcom` for the same
 robot refuses to start. Runs continuously (full screen) by default; --once
 prints a single report. Config: -c FILE, else ~/.config/capcom.yaml, else
 capcom.yaml next to this program (the one in the repo).
+
+Each run records events, telemetry and the commands it sent under
+~/.local/state/capcom/<robot>/ (docs/recording.md); M saves a mark;
+--journal also captures the robot's journal.
 """
 import argparse
 import json
@@ -21,6 +25,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -54,6 +59,12 @@ DEFAULTS = {
     'log_service': 'rosrider',  # service whose journal is shown first
     'beep': True,         # beep when a robot goes to CAUTION / NO GO
     'chart': 'dots',      # volts / amps charts: dots (small) or braille
+    'record': True,       # record each run on this computer (recording below)
+    'record_dir': '~/.local/state/capcom',
+    'record_journal': 'off',   # off / warn / all: capture the robot's journal
+    'journal_mb': 200,    # a session's journal.log stops at this size
+    'keep_sessions': 30,  # older sessions are deleted at start ...
+    'keep_mb': 2000,      # ... and the oldest while all of them pass this
 }
 TIMEBASES = [60, 300, 600, 1800, 3600]
 LAMP_W = 7                  # width of every annunciator lamp
@@ -180,6 +191,7 @@ for i in /sys/class/net/*; do
     rate=$(echo "$l" | sed -n 's/.*tx bitrate: *\([0-9.]*\) MBit.*/\1/p')
     [ -n "$sig" ] && { echo "@wifi=$sig $rate"; break; }
 done
+echo "@clock=$(date +%%s.%%N)"
 '''
 
 
@@ -199,6 +211,7 @@ def fetch_services(robot):
         res['error'] = 'SSH TIMED OUT'
         return res
     res['t'] = time.monotonic()
+    t_wall = time.time()
     if p.returncode != 0:
         err = (p.stderr.strip().splitlines() or [f'ssh exit {p.returncode}'])[-1]
         res['error'] = err.upper()
@@ -212,6 +225,11 @@ def fetch_services(robot):
         elif line.startswith('@uptime='):
             try:
                 res['uptime'] = float(line[8:])
+            except ValueError:
+                pass
+        elif line.startswith('@clock='):      # robot clock - this one's
+            try:                              # (+ ssh's close, ~10 ms)
+                res['clock_offset'] = round(float(line[7:]) - t_wall, 3)
             except ValueError:
                 pass
         elif line.startswith('@temp='):       # millidegrees C
@@ -1220,13 +1238,549 @@ def run_once(robots, defaults, ros_ok, no_services, no_battery,
 
 
 # --------------------------------------------------------------------------- #
+# recording: what happened, when, and what capcom did, in files on this
+# computer, so a problem can be looked at afterwards (docs/recording.md).
+#
+#   <record_dir>/<robot>/transactions.log      every command sent, all runs
+#   <record_dir>/<robot>/marks/<time>_m<n>/    snapshots taken with M
+#   <record_dir>/<robot>/sessions/<time>/      one folder per capcom run:
+#       session.txt  events.log  telemetry.csv  polls.jsonl  [journal.log]
+#
+# Everything except journal.log (--journal) comes from what capcom already
+# polls and listens to: recording adds no load on the robot or the network.
+
+SESSION_RE = re.compile(r'^\d{4}-\d\d-\d\d_\d{6}$')
+JOURNAL_LEVELS = ('off', 'warn', 'all')
+FLAP_N, FLAP_SEC = 4, 10.0     # more changes than FLAP_N in FLAP_SEC: folded
+TRANSACTIONS_MAX = 10 << 20    # bytes; then transactions.log -> .log.1
+MARK_JOURNAL_MIN = 10          # minutes of service journal in a mark
+MARK_JOURNAL_LINES = 5000      # at most, from the end
+EVENT_KIND = {'state': 'STATE', 'svc': 'SERVICE', 'lamp': 'LAMP',
+              'drive': 'LAMP', 'cmd': 'LAMP', 'link': 'LINK', 'ssh': 'SSH',
+              'ping': 'PING', 'thr': 'PI', 'program': 'PROGRAM'}
+
+
+def wall(t=None):
+    """local time with milliseconds: 2026-12-14 16:33:48.120"""
+    return datetime.fromtimestamp(time.time() if t is None else t) \
+        .strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+
+
+def capcom_version():
+    here = os.path.dirname(os.path.realpath(__file__))
+    try:
+        p = subprocess.run(['git', '-C', here, 'describe', '--always',
+                            '--dirty'], capture_output=True, text=True,
+                           timeout=5)
+        return p.stdout.strip() or 'unknown'
+    except (OSError, subprocess.TimeoutExpired):
+        return 'unknown'
+
+
+def robot_facts(robot, svc, tel, pings):
+    """-> {key: (label, value)}: what events.log follows. A key that is
+    missing this time (no poll yet, ssh down) keeps its last value."""
+    f = {}
+    if tel is not None or svc is not None:
+        f['state'] = ('ROBOT', assess(robot, svc, tel)[0])
+    if svc is not None:
+        err = re.sub(r'^SSH: ', '', svc['error'] or '')
+        f['ssh'] = ('SSH', err or 'OK')
+        if not svc['error']:
+            rates = tel['rates'] if tel else None
+            for s in svc['services']:
+                h = service_health(robot, s, rates)
+                word = (f'{h[0]} ({h[3]})' if h[3] else h[0]) if h \
+                    else s['state'].upper()
+                f['svc:' + s['name']] = (s['name'].upper(),
+                                         f'{s["enabled"].upper()} {word}')
+            if svc.get('throttled') is not None:
+                f['thr'] = ('PI THROTTLE', throttle_text(svc['throttled'])[0])
+    if tel is not None:
+        last = tel['last']
+        if last is not None and tel['age'] <= float(robot['los']):
+            f['link'] = ('LINK', 'OK')
+            pwr, mot = last[3], last[4]
+            for *_, lamps in status_rows(pwr, mot):
+                for name, lit, sev in lamps:
+                    if name == 'POWER':
+                        f['lamp:POWER'] = ('POWER', 'ALERT' if sev == STOP
+                                           else 'GOOD')
+                    elif name.startswith('DRIVE_'):
+                        f['drive'] = ('DRIVE MODE', name[6:])
+                    elif name[2:] not in ('FWD', 'REV'):  # wheel direction
+                        f['lamp:' + name] = (name, 'ON' if lit else 'off')
+            f['cmd'] = ('CMD_TIMEOUT', 'ON' if pwr & CMD_TIMEOUT else 'off')
+        elif last is not None or tel['since_start'] >= float(robot['los']):
+            f['link'] = ('LINK', 'LOS')
+        if robot.get('program_topic'):
+            f['program'] = ('PROGRAM', tel['program'] or '-')
+    if pings is not None and len(pings) >= 2:
+        lost = pings[-1][1] is None and pings[-2][1] is None
+        f['ping'] = ('PING', 'NO REPLY' if lost else 'OK')
+    return f
+
+
+def rates_json(rates):
+    out = {}
+    for k, v in (rates or {}).items():
+        if k[0] == '@node':
+            out['node ' + k[1]] = (None if v[0] is None
+                                   else 'READY' if v[0] else 'NO REPLY')
+        else:
+            out[k[0] + (f' [{k[1]}]' if k[1] else '')] = round(v[0], 2)
+    return out
+
+
+# One journalctl on the robot follows every *_upstart service (its output and
+# systemd's start / stop lines) and the kernel. A capture that reconnects
+# kills the one it left behind on the robot (a dropped link can leave it
+# running there until its next write fails). warn: -p warning, all levels
+# otherwise.
+JOURNAL_SCRIPT = r'''
+pidf=/tmp/capcom-journal.%(client)s.pid
+old=$(cat "$pidf" 2>/dev/null)
+[ -n "$old" ] && [ "$(cat /proc/$old/comm 2>/dev/null)" = journalctl ] && \
+    kill "$old" 2>/dev/null
+um=""; sm=""
+for d in "%(ros_dir)s"/*_upstart.d; do
+    [ -d "$d" ] || continue
+    u=$(basename "$d" .d).service
+    um="$um _SYSTEMD_UNIT=$u"; sm="$sm UNIT=$u"
+done
+echo $$ > "$pidf"
+if [ -n "$um" ]; then
+    exec journalctl -f --no-pager -o short-iso-precise %(opts)s $um + $sm + _TRANSPORT=kernel
+else
+    exec journalctl -f --no-pager -o short-iso-precise %(opts)s _TRANSPORT=kernel
+fi
+'''
+JOURNAL_TS_RE = re.compile(r'^(\d{4}-\d\d-\d\d)T(\d\d:\d\d:\d\d)')
+
+
+class JournalCapture:
+    """Follows the robot's service and kernel journal into journal.log
+    (--journal). One ssh connection; on a dropped link it reconnects every
+    10 s and asks for what it missed (the robot keeps its journal in RAM
+    until reboot). Stops for good at journal_mb."""
+
+    def __init__(self, robot, path, level, recorder):
+        self.robot = robot
+        self.path = path
+        self.level = level
+        self.rec = recorder
+        self.cap = float(robot['journal_mb']) * (1 << 20)
+        self.size = 0
+        self.since = None           # robot time of the last line received
+        self.proc = None
+        self.stop = threading.Event()
+        self.client = re.sub(r'[^A-Za-z0-9_.-]', '_',
+                             f'{os.uname().nodename}-{robot["name"]}')
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _cmd(self):
+        opts = '-p warning' if self.level == 'warn' else ''
+        opts += (f" --since '{self.since}'" if self.since else ' -n 100')
+        script = JOURNAL_SCRIPT % {'client': self.client, 'opts': opts,
+                                   'ros_dir': self.robot['ros_dir']}
+        return ['ssh', '-o', 'BatchMode=yes',
+                '-o', f'ConnectTimeout={int(self.robot["ssh_timeout"])}',
+                '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3',
+                self.robot['host'], 'sh -c ' + shlex.quote(script)]
+
+    def _run(self):
+        down = False
+        with open(self.path, 'a', buffering=1, errors='replace') as out:
+            while not self.stop.is_set():
+                try:
+                    self.proc = subprocess.Popen(
+                        self._cmd(), stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        text=True, bufsize=1, errors='replace')
+                except OSError as e:
+                    self.rec.event('JOURNAL', f'capture failed: {e}')
+                    return
+                got = False
+                for line in self.proc.stdout:
+                    if not got:
+                        got = True
+                        if down:
+                            self.rec.event('JOURNAL', 'capture reconnected')
+                            down = False
+                    out.write(line)
+                    self.size += len(line)
+                    m = JOURNAL_TS_RE.match(line)
+                    if m:
+                        self.since = f'{m.group(1)} {m.group(2)}'
+                    if self.size > self.cap:
+                        self.rec.event('JOURNAL', 'capture stopped: journal.log '
+                                       f'reached {self.robot["journal_mb"]} MB')
+                        self.close()
+                        return
+                self.proc.wait()
+                if self.stop.is_set():
+                    return
+                if not down:
+                    self.rec.event('JOURNAL', 'capture lost the robot, '
+                                   'retrying every 10 s')
+                    down = True
+                self.stop.wait(10.0)
+
+    def close(self):
+        self.stop.set()
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+
+
+# Read only. What a mark (M) saves from the robot, in sections.
+MARK_SCRIPT = r'''
+sec() { echo; echo "### $*"; }
+sec date; date -Iseconds; uptime
+units=""
+for d in "%(ros_dir)s"/*_upstart.d; do
+    [ -d "$d" ] && units="$units $(basename "$d" .d)"
+done
+sec "systemctl status (*_upstart)"
+[ -n "$units" ] && systemctl status --no-pager -n 0 $units 2>&1
+since=$(date -d '-%(minutes)d min' '+%%Y-%%m-%%d %%H:%%M:%%S')
+sec "journal: *_upstart since $since (last %(lines)d lines)"
+um=""; sm=""
+for u in $units; do um="$um _SYSTEMD_UNIT=$u.service"; sm="$sm UNIT=$u.service"; done
+[ -n "$units" ] && journalctl --no-pager -o short-iso-precise --since "$since" \
+    $um + $sm 2>&1 | tail -n %(lines)d
+sec "kernel, this boot (last 300 lines)"
+journalctl --no-pager -o short-iso-precise -k -b 2>&1 | tail -n 300
+sec "chronyc tracking"; chronyc tracking 2>&1
+sec "network"
+ip -br addr 2>&1
+for i in /sys/class/net/*; do
+    [ -d "$i/wireless" ] || continue
+    n=$(basename "$i")
+    echo "$n: $(iw dev "$n" link 2>&1 | tr '\n' ' ')"
+    echo "$n power save: $(iw dev "$n" get power_save 2>&1)"
+    echo "$n multicast:"; ip maddr show dev "$n" 2>&1
+done
+sec "throttled"; vcgencmd get_throttled 2>&1
+sec "disk"; df -h / /tmp 2>&1
+sec "memory"; free -m 2>&1
+sec "top"; top -b -n 1 2>&1 | head -n 25
+sec "workspaces (git)"
+for d in "$HOME"/*_ws/src/* "$HOME"/workspaces/*/src/*; do
+    [ -d "$d/.git" ] || continue
+    echo "$d: $(git -C "$d" log -1 --format='%%h %%cd %%s' --date=iso 2>&1)" \
+         "($(git -C "$d" status --porcelain 2>/dev/null | wc -l) changed)"
+done
+'''
+
+
+class Recorder:
+    """Writes one capcom run's session folder, transactions.log and marks."""
+
+    def __init__(self, robot, argv, config, journal, show_services):
+        self.robot = robot
+        self.lock = threading.Lock()
+        self.error = None             # first write error, shown once
+        self.facts = {}               # key -> value last written
+        self.labels = {}
+        self.changes = {}             # key -> deque of change times
+        self.flapping = {}            # key -> [changes, t first]
+        self.poll_t = None            # last poll written to polls.jsonl
+        self.tel_sec = None           # last second written to telemetry.csv
+        self.marks = 0
+        self.show_services = show_services
+        self.journal = None
+        self.root = os.path.join(os.path.expanduser(robot['record_dir']),
+                                 robot['name'])
+        stamp = datetime.now().strftime('%Y-%m-%d_%H%M%S')
+        sessions = os.path.join(self.root, 'sessions')
+        self.dir = os.path.join(sessions, stamp)
+        os.makedirs(self.dir, exist_ok=True)
+        self.prune(sessions, stamp)
+        latest = os.path.join(self.root, 'latest')
+        try:
+            tmp = latest + '.new'
+            if os.path.lexists(tmp):
+                os.remove(tmp)
+            os.symlink(os.path.join('sessions', stamp), tmp)
+            os.replace(tmp, latest)
+        except OSError:
+            pass
+        self.tpath = os.path.join(self.root, 'transactions.log')
+        try:
+            if os.path.getsize(self.tpath) > TRANSACTIONS_MAX:
+                os.replace(self.tpath, self.tpath + '.1')
+        except OSError:
+            pass
+        self.events = open(os.path.join(self.dir, 'events.log'), 'a',
+                           buffering=1)
+        self.trans = open(self.tpath, 'a', buffering=1)
+        self.tel = open(os.path.join(self.dir, 'telemetry.csv'), 'a',
+                        buffering=1)
+        self.tel.write('time,msgs,volts,amps,link_hz,phase,pwr,mot,sys,'
+                       'ping_ms\n')
+        self.polls = open(os.path.join(self.dir, 'polls.jsonl'), 'a',
+                          buffering=1)
+        with open(os.path.join(self.dir, 'session.txt'), 'w') as f:
+            f.write(f'start     {wall()}\n'
+                    f'capcom    {capcom_version()} (pid {os.getpid()})\n'
+                    f'command   {" ".join(shlex.quote(a) for a in argv)}\n'
+                    f'config    {config}\n'
+                    f'robot     {robot["name"]}  host {robot["host"]}  '
+                    f'domain {robot["domain_id"]}  model {robot.get("model", "-")}\n'
+                    f'journal   {journal}\n'
+                    f'echo      {os.uname().nodename}\n')
+        self.transaction('START', f'capcom {capcom_version()} pid '
+                         f'{os.getpid()}, session {stamp}'
+                         + (f', journal {journal}' if journal != 'off' else ''))
+        if journal != 'off':
+            self.journal = JournalCapture(
+                robot, os.path.join(self.dir, 'journal.log'), journal, self)
+
+    def prune(self, sessions, keep):
+        """Delete the oldest sessions past keep_sessions / keep_mb. Marks and
+        transactions.log are not touched."""
+        try:
+            names = sorted(n for n in os.listdir(sessions)
+                           if SESSION_RE.match(n) and n != keep)
+        except OSError:
+            return
+
+        def size(d):
+            total = 0
+            for dp, _, files in os.walk(d):
+                for fn in files:
+                    try:
+                        total += os.path.getsize(os.path.join(dp, fn))
+                    except OSError:
+                        pass
+            return total
+        sizes = {n: size(os.path.join(sessions, n)) for n in names}
+        limit = float(self.robot['keep_mb']) * (1 << 20)
+        keep_n = max(0, int(self.robot['keep_sessions']) - 1)
+        while names and (len(names) > keep_n
+                         or sum(sizes[n] for n in names) > limit):
+            n = names.pop(0)
+            shutil.rmtree(os.path.join(sessions, n), ignore_errors=True)
+
+    def _write(self, f, text):
+        try:
+            f.write(text)
+        except (OSError, ValueError) as e:
+            if self.error is None:
+                self.error = str(e)
+
+    def event(self, kind, text):
+        with self.lock:
+            self._write(self.events, f'{wall()} {kind:<8} {text}\n')
+
+    def transaction(self, what, text):
+        """a command capcom sent, or its result: transactions.log (all runs)
+        and this session's events.log"""
+        with self.lock:
+            self._write(self.trans, f'{wall()} {self.robot["name"]:<10} '
+                                    f'{what:<6} {text}\n')
+            self._write(self.events, f'{wall()} {what:<8} {text}\n')
+
+    def update(self, facts):
+        """Write what changed since the last call to events.log. A value
+        that flips more than FLAP_N times in FLAP_SEC is folded into one
+        line, and one more when it has settled."""
+        now = time.monotonic()
+        for key, (label, val) in facts.items():
+            kind = EVENT_KIND.get(key.split(':')[0], key.upper())
+            self.labels[key] = (kind, label)
+            old = self.facts.get(key)
+            if old == val:
+                continue
+            self.facts[key] = val
+            if old is None:              # first value; lamps that are off
+                if val != 'off':         # aren't worth a line each
+                    self.event(kind, f'{label}: {val}')
+                continue
+            hist = self.changes.setdefault(key, deque())
+            hist.append(now)
+            while hist and hist[0] < now - FLAP_SEC:
+                hist.popleft()
+            if key in self.flapping:
+                self.flapping[key][0] += 1
+            elif len(hist) > FLAP_N:
+                self.flapping[key] = [len(hist), hist[0]]
+                self.event(kind, f'{label}: FLAPPING, {len(hist)} changes in '
+                           f'{FLAP_SEC:g} s, now {val} (folded until it '
+                           'settles)')
+            else:
+                self.event(kind, f'{label}: {old} -> {val}')
+        for key, (n, t0) in list(self.flapping.items()):
+            hist = self.changes[key]
+            while hist and hist[0] < now - FLAP_SEC:
+                hist.popleft()
+            if not hist:
+                kind, label = self.labels[key]
+                self.event(kind, f'{label}: settled after {n} changes in '
+                           f'{now - t0 - FLAP_SEC:.0f} s, now {self.facts[key]}')
+                del self.flapping[key]
+
+    def telemetry(self, tel, pings):
+        """one telemetry.csv row per whole second gone by"""
+        now_m, now_w = time.monotonic(), time.time()
+        sec = int(now_m) - 1
+        if self.tel_sec is None:
+            self.tel_sec = sec - 1
+        buckets = {b[0]: b for b in tel['buckets']} if tel else {}
+        for s in range(max(self.tel_sec + 1, sec - 5), sec + 1):
+            row = [datetime.fromtimestamp(now_w - (now_m - s))
+                   .strftime('%Y-%m-%d %H:%M:%S')]
+            b = buckets.get(s)
+            if b and b[3]:
+                row += [str(b[3]), f'{b[1] / b[3]:.3f}', f'{b[2] / b[3]:.3f}']
+            else:
+                row += ['0', '', '']
+            last = tel['last'] if tel else None
+            if last and s <= last[0] < s + 1.5:
+                hz = tel['hz']
+                row += ['' if hz is None else f'{hz:.1f}', str(last[6]),
+                        f'0x{last[3]:02X}', f'0x{last[4]:02X}',
+                        f'0x{last[5]:02X}']
+            else:
+                row += ['', '', '', '', '']
+            ping = [rtt for t, rtt in (pings or ()) if s <= t < s + 1]
+            row.append('' if not ping else 'lost' if ping[-1] is None
+                       else f'{ping[-1]:.1f}')
+            with self.lock:
+                self._write(self.tel, ','.join(row) + '\n')
+        self.tel_sec = sec
+
+    def poll(self, res, tel):
+        """one polls.jsonl line per service poll"""
+        if res is None or res['t'] == self.poll_t:
+            return
+        self.poll_t = res['t']
+        rates = tel['rates'] if tel else None
+        svcs = []
+        for s in res['services']:
+            h = service_health(self.robot, s, rates)
+            svcs.append({'name': s['name'], 'enabled': s['enabled'],
+                         'state': s['state'], 'since': s['since'],
+                         'pid': s['pid'], 'procs': s['procs'],
+                         'health': h[0] if h else None,
+                         'reason': h[3] if h else None})
+        thr = res.get('throttled')
+        rec = {'time': wall(), 'ssh_error': res['error'],
+               'uptime_s': res['uptime'], 'load': res['load'],
+               'ncpu': res['ncpu'], 'temp_c': res['temp'],
+               'throttled': None if thr is None else f'0x{thr:X}',
+               'wifi_dbm': res['wifi'], 'wifi_mbit': res['rate'],
+               'clock_offset_s': res.get('clock_offset'),
+               'services': svcs, 'rates_hz': rates_json(rates)}
+        with self.lock:
+            self._write(self.polls, json.dumps(rec) + '\n')
+
+    def mark(self, state_text, say):
+        """M: note it in events.log and save a snapshot folder; the robot
+        part runs in the background. say(text, level) reports on screen."""
+        self.marks += 1
+        n = self.marks
+        stamp = datetime.now().strftime('%Y-%m-%d_%H%M%S')
+        d = os.path.join(self.root, 'marks', f'{stamp}_m{n}')
+        rel = os.path.relpath(d, self.root)
+        self.event('MARK', f'{n} -> {rel}')
+        try:
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, 'state.txt'), 'w') as f:
+                f.write(f'mark {n} at {wall()}\nsession {self.dir}\n\n')
+                f.write(state_text)
+            # the end of this session's files: the last 10 minutes or so
+            for name, keep in (('events.log', 400), ('telemetry.csv', 600),
+                               ('polls.jsonl', 120)):
+                with open(os.path.join(self.dir, name)) as fi:
+                    lines = fi.readlines()
+                head = lines[:1] if name == 'telemetry.csv' else []
+                with open(os.path.join(d, name), 'w') as fo:
+                    fo.writelines(head + lines[len(head):][-keep:])
+        except OSError as e:
+            say(f'MARK {n} FAILED: {e}'.upper(), 2)
+            return
+        if not self.show_services:
+            say(f'MARK {n} SAVED (NO ROBOT PART: --no-services)', 0)
+            return
+        say(f'MARK {n}: READING THE ROBOT...', 1)
+
+        def work():
+            script = MARK_SCRIPT % {'ros_dir': self.robot['ros_dir'],
+                                    'minutes': MARK_JOURNAL_MIN,
+                                    'lines': MARK_JOURNAL_LINES}
+            try:
+                p = subprocess.run(
+                    ['ssh', '-o', 'BatchMode=yes',
+                     '-o', f'ConnectTimeout={int(self.robot["ssh_timeout"])}',
+                     self.robot['host'], 'sh -c ' + shlex.quote(script)],
+                    capture_output=True, text=True, errors='replace',
+                    stdin=subprocess.DEVNULL, timeout=60)
+                out, ok = p.stdout + p.stderr, p.returncode != 255
+            except subprocess.TimeoutExpired:
+                out, ok = 'ssh timed out\n', False
+            try:
+                with open(os.path.join(d, 'robot.txt'), 'w') as f:
+                    f.write(out)
+            except OSError as e:
+                say(f'MARK {n} FAILED: {e}'.upper(), 2)
+                return
+            if ok:
+                say(f'MARK {n} SAVED: {rel.upper()}', 0)
+            else:
+                self.event('MARK', f'{n}: robot not reachable, saved '
+                           'capcom\'s side only')
+                say(f'MARK {n} SAVED, ROBOT NOT REACHABLE', 1)
+        threading.Thread(target=work, daemon=True).start()
+
+    def close(self):
+        if self.journal:
+            self.journal.close()
+        self.transaction('QUIT', 'capcom quit')
+        with self.lock:
+            for f in (self.events, self.trans, self.tel, self.polls):
+                try:
+                    f.close()
+                except OSError:
+                    pass
+
+
+class RecordLoop:
+    """Feeds the recorder once a second from what capcom already has."""
+
+    def __init__(self, rec, poller, listener, pinger):
+        self.rec, self.poller = rec, poller
+        self.listener, self.pinger = listener, pinger
+        self.stop = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while not self.stop.wait(1.0 - time.time() % 1.0 + 0.05):
+            try:
+                svc = self.poller.result if self.poller else None
+                tel = self.listener.snapshot() if self.listener else None
+                pings = list(self.pinger.samples) if self.pinger else None
+                self.rec.poll(svc, tel)
+                self.rec.update(robot_facts(self.rec.robot, svc, tel, pings))
+                self.rec.telemetry(tel, pings)
+            except Exception as e:  # noqa: BLE001  keep the console running
+                if self.rec.error is None:
+                    self.rec.error = f'recorder: {e}'
+
+
+# --------------------------------------------------------------------------- #
 # mission control (curses)
 
 class MissionControl:
     def __init__(self, scr, robots, defaults, bus, pollers, pingers, logs,
-                 ros_error, show_services, show_battery):
+                 ros_error, show_services, show_battery, recorder=None):
         import curses
         self.c = curses
+        self.rec = recorder              # None: not recording
+        self.rec_error = None            # recording error already shown
         self.scr = scr
         self.robots = robots
         self.bus = bus
@@ -1352,6 +1906,9 @@ class MissionControl:
                 continue
             if k in (ord('q'), ord('Q')):
                 return
+            if k in (ord('m'), ord('M')):
+                self.mark()
+                continue
             if self.logview:
                 self.logview_key(k)
                 continue
@@ -1421,14 +1978,34 @@ class MissionControl:
     def say(self, text, attr, seconds):
         self.msg = (text, attr, time.monotonic() + seconds)
 
+    def mark(self):
+        """M: a MARK line in events.log and a snapshot folder"""
+        if not self.rec:
+            self.say('NOT RECORDING: NO MARK', self.DIM, 4)
+            return
+        rows = sorted(f'{kind:<8} {label}: {self.rec.facts.get(key)}'
+                      for key, (kind, label) in self.rec.labels.items())
+        attrs = [self.GRN_B, self.AMB, self.RED]
+        self.rec.mark('state now:\n' + '\n'.join(rows) + '\n',
+                      lambda text, lvl: self.say(text, attrs[lvl], 8))
+
+    def record(self, what, text):
+        if self.rec:
+            self.rec.transaction(what, text)
+
     def start_power(self, robot, verb):
         name = robot['name'].upper()
         n = len(self.running_units(robot))
         what = f': STOPPING {n} SERVICE{"S" if n > 1 else ""}' if n else ''
         self.say(f'{verb.upper()} {name}{what}...', self.AMB, STOP_WAIT + 45)
+        units = self.running_units(robot)
+        self.record('SEND', f'{verb}, stopping first: {" ".join(units) or "-"}')
 
         def work():
+            t0 = time.monotonic()
             ok, why = robot_power(robot, verb)
+            self.record('DONE' if ok else 'FAIL',
+                        f'{verb}: {why} ({time.monotonic() - t0:.1f} s)')
             if ok:
                 self.say(f'{verb.upper()} {name}: {why}',
                          self.AMB if 'NOT STOPPED' in why else self.GRN_B, 8)
@@ -1457,9 +2034,14 @@ class MissionControl:
         if name is None:
             name = f'{units.upper()} ON {robot["name"].upper()}'
         self.say(f'{verb.upper()} {name}...', self.AMB, 60)
+        what = f'{verb} {units if isinstance(units, str) else " ".join(units)}'
+        self.record('SEND', what)
 
         def work():
+            t0 = time.monotonic()
             ok, why = service_action(robot, units, verb)
+            self.record('DONE' if ok else 'FAIL',
+                        f'{what}: {why} ({time.monotonic() - t0:.1f} s)')
             if ok:
                 self.say(f'{verb.upper()} {name}: DONE', self.GRN_B, 6)
             else:
@@ -1523,6 +2105,13 @@ class MissionControl:
         self.put(0, 0, ' ' * w, bar)
         self.put(0, max(0, (w - len(met)) // 2), met, bar)
         self.put(0, max(0, w - len(gmt) - 1), gmt, bar)
+        if self.rec:                     # recording; JOURNAL loads the robot
+            j = self.rec.journal
+            self.put(0, 1, 'REC' + (f' JOURNAL {j.level.upper()}' if j and
+                                    not j.stop.is_set() else ''), bar)
+            if self.rec.error and self.rec_error is None:
+                self.rec_error = self.rec.error
+                self.say(f'RECORDING: {self.rec.error}'.upper(), self.RED, 12)
 
         # footer
         tb = TIMEBASES[self.tb_idx]
@@ -1534,6 +2123,8 @@ class MissionControl:
                      ('→ ', self.WHT), ('LOG   ', self.DIM)]
         if self.show_services:
             foot += [('A ', self.WHT), ('ALL   ', self.DIM)]
+        if self.rec:
+            foot += [('M ', self.WHT), ('MARK   ', self.DIM)]
         foot += [('P ', self.WHT), ('POWER', self.DIM)]
         if self.logview:
             foot = [(' ← ', self.WHT), ('BACK  ', self.DIM),
@@ -1543,6 +2134,8 @@ class MissionControl:
                 foot += [(f'{key.upper()} ', self.WHT),
                          (f'{verb.upper()}  ', self.DIM)]
             foot += [('A ', self.WHT), ('ALL  ', self.DIM)]
+            if self.rec:
+                foot += [('M ', self.WHT), ('MARK  ', self.DIM)]
         if self.confirm is not None:
             kind, robot, arg = self.confirm
             rname = robot['name'].upper()
@@ -2273,7 +2866,9 @@ def single_instance(name):
     return fd                            # keep open: closing drops the lock
 
 
-def run_live(robots, defaults, ros_ok, no_services, no_battery):
+def run_live(robots, defaults, ros_ok, no_services, no_battery,
+             record=None):
+    """record: None, or (argv, config path, journal level)"""
     import curses
     import locale
     locale.setlocale(locale.LC_ALL, '')
@@ -2291,13 +2886,29 @@ def run_live(robots, defaults, ros_ok, no_services, no_battery):
                                       for r in robots}
     pingers = {r['name']: PingMonitor(r) for r in robots}
     logs = {r['name']: LogStream(r) for r in robots}
+    rec = loop = None
+    if record:
+        r = robots[0]
+        try:
+            rec = Recorder(r, record[0], record[1], record[2],
+                           not no_services)
+            loop = RecordLoop(rec, pollers.get(r['name']),
+                              bus.listeners[r['name']] if bus else None,
+                              pingers[r['name']])
+        except OSError as e:
+            print(f'capcom: not recording: {e}', file=sys.stderr)
+            time.sleep(2)
     try:
         curses.wrapper(lambda scr: MissionControl(
             scr, robots, defaults, bus, pollers, pingers, logs, ros_error,
-            not no_services, not no_battery).run())
+            not no_services, not no_battery, rec).run())
     except KeyboardInterrupt:
         pass
     finally:
+        if loop:
+            loop.stop.set()
+        if rec:
+            rec.close()
         for p in pollers.values():
             p.stop.set()
             p.kick.set()
@@ -2346,6 +2957,13 @@ def main():
                     help='no beep when a robot goes to CAUTION / NO GO')
     ap.add_argument('--no-services', action='store_true')
     ap.add_argument('--no-battery', action='store_true')
+    ap.add_argument('--no-record', action='store_true',
+                    help='record nothing on this computer')
+    ap.add_argument('-j', '--journal', nargs='?', const='warn',
+                    choices=JOURNAL_LEVELS, metavar='LEVEL',
+                    help='also capture the robot\'s service and kernel journal '
+                         'into the session: warn (warnings and errors, the '
+                         'default) or all. Loads the robot and the network')
     args = ap.parse_args()
 
     if args.config is None:
@@ -2386,7 +3004,19 @@ def main():
                  args.lines if args.log else 0)
     else:
         lock = single_instance(robots[0]['name'])  # noqa: F841 (held)
-        run_live(robots, defaults, ros_ok, args.no_services, args.no_battery)
+        record = None
+        if robots[0]['record'] and not args.no_record:
+            journal = str(args.journal or robots[0]['record_journal']).lower()
+            if journal in ('false', 'no', 'none', '0'):
+                journal = 'off'
+            if journal not in JOURNAL_LEVELS:
+                sys.exit(f'capcom: record_journal: {journal}? '
+                         f'({" / ".join(JOURNAL_LEVELS)})')
+            if args.no_services:
+                journal = 'off'
+            record = (sys.argv, args.config, journal)
+        run_live(robots, defaults, ros_ok, args.no_services, args.no_battery,
+                 record)
 
 
 if __name__ == '__main__':

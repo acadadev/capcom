@@ -48,6 +48,13 @@ defaults:
   beep: true                     # beep when the robot goes to CAUTION / NO GO
   chart: dots                    # volts/amps charts: dots (small) or braille (finer, big
                                  # square dots in gnome-terminal)
+  record: true                   # record each run in record_dir (docs/recording.md)
+  record_dir: ~/.local/state/capcom
+  record_journal: 'off'          # off / warn / all: capture the robot's journal
+                                 # (loads robot and network; or --journal)
+  journal_mb: 200                # a session's journal.log stops at this size
+  keep_sessions: 30              # sessions kept (marks are never deleted)
+  keep_mb: 2000                  # most disk all sessions may use
   # ROS setup files sourced when rclpy / rosrider_interfaces are not importable
   # ros_setup: [/opt/ros/jazzy/setup.bash, ~/workspaces/rosrider_ws/install/setup.bash]
 

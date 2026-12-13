@@ -116,12 +116,18 @@ window can't double the ssh polling.
 | `R` | Poll the robot now (RECYCLE) |
 | `A` | All running services: then `R` restart all or `S` stop all |
 | `P` | Power menu, then `R` reboot or `P` power off; stops all services first |
+| `M` | Mark: note the moment and save a snapshot of the robot's state |
 
 In the log view: `←` goes back, `↑` `↓` `PgUp` `PgDn` `Home` `End`
 scroll, and `R` `S` `T` `E` `D` restart, stop, start, enable or disable the
 service at once.
 
 Full details: [docs/operating.md](docs/operating.md).
+
+Each run records its events, telemetry and the commands it sent under
+`~/.local/state/capcom/<robot>/`, with no extra load on the robot;
+`--journal` also captures the robot's logs. See
+[docs/recording.md](docs/recording.md).
 
 ## Documentation
 
@@ -131,6 +137,8 @@ Full details: [docs/operating.md](docs/operating.md).
   commands, command-line options
 - [docs/configuration.md](docs/configuration.md): the YAML file and the service
   health checks
+- [docs/recording.md](docs/recording.md): what each run records, marks, and
+  capturing the robot's journal
 - [docs/robot-setup.md](docs/robot-setup.md): what the robot needs (ssh, sudo,
   services)
 - [docs/testing.md](docs/testing.md): `diag_inject` for testing the alarms,

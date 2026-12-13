@@ -59,6 +59,12 @@ setups usually export. Without a match it watches the first robot in the list.
 | `beep` | `true` | Beep when the robot gets worse |
 | `chart` | `dots` | Volts and amps chart style: `dots` (the font's small `˙` `·` `.`, one point per column, three heights per row) or `braille` (2 × 4 braille dots per cell: twice the detail, but gnome-terminal draws them as big squares) |
 | `ros_setup` | Jazzy + `~/workspaces/rosrider_ws` | ROS setup files sourced if `rclpy` or `rosrider_interfaces` can't be imported |
+| `record` | `true` | Record each run (see [recording.md](recording.md)) |
+| `record_dir` | `~/.local/state/capcom` | Where recordings go, one folder per robot |
+| `record_journal` | `off` | Capture the robot's journal: `off`, `warn` or `all` (`--journal`) |
+| `journal_mb` | `200` | A session's `journal.log` stops at this size |
+| `keep_sessions` | `30` | Sessions kept; older ones are deleted at start |
+| `keep_mb` | `2000` | Most space all sessions may use |
 
 ## Service health checks
 

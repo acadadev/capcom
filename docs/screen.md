@@ -12,6 +12,7 @@ footer is always the bottom row, however small the terminal; see
 |---|---|
 | `MET 000:12:34` | Mission elapsed time: how long this `capcom` has been running |
 | `GMT 342:12:45:49` | UTC as day of year : hours : minutes : seconds |
+| `REC` | On the left: this run is being recorded; `REC JOURNAL WARN` / `ALL` while the robot's journal is captured too (see [recording.md](recording.md)) |
 
 ## Panel title
 
