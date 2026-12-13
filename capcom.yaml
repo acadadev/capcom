@@ -86,7 +86,7 @@ robots:
                      topic: [/rosrider/diagnostics, /odom, /joint_states]}
       cam:          {procs: [camera_node], topic: /camera/camera_info, min_hz: 5}
       april:        {procs: [apriltag_node], topic: /detections, min_hz: 5}
-      fximu2:       {procs: [fximu2_node], topic: /imu/data, min_hz: 40}   # publishes at 50 Hz
+      fximu2:       {procs: [fximu2_node], topic: /imu/data, min_hz: 20}   # publishes at 25 Hz
       carpet_localization: {procs: [carpet_localization.py], node: /carpet_localization,
                             topic: /carpet_pose, alarm: false}  # silent with no tag in view
       carpet_driver: {procs: [carpet_driver.py], node: /carpet_driver,
