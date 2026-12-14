@@ -42,11 +42,13 @@ when capcom ends, even after a crash. `--once` takes no lock.
 | Key | |
 |---|---|
 | `Q` | Quit. `Esc` does not quit |
-| `↑` `↓` (`k` `j`) | Select a service |
-| `→` (`⏎`) | Log view for the selected service |
-| `+` `-` | Chart time base: 1, 5, 10, 30, 60 minutes |
+| `TAB` | Other page: 1 SERVICES / 2 GRAPHS (see [screen.md](screen.md#pages)); a new WARNING turns to its page by itself |
+| `1` `2` | Page 1 SERVICES, page 2 GRAPHS |
+| `↑` `↓` (`k` `j`) | Select a service (page 1) |
+| `→` (`⏎`) | Log view for the selected service (page 1) |
+| `+` `-` | Chart time base: 1, 5, 10, 30, 60 minutes (page 2) |
 | `R` | Poll the robot now instead of waiting for the next poll |
-| `A` | All-services menu: restart or stop every running service |
+| `A` | All-services menu: restart or stop every running service (page 1) |
 | `M` | Mark: a line in the event log and a snapshot folder (see [recording.md](recording.md#marks-m)) |
 | `P` | Power menu |
 
@@ -73,6 +75,7 @@ the rows. The title shows the unit, its state, and `FOLLOWING` or
 | `A` | All-services menu |
 | `M` | Mark |
 | `P` | Power menu |
+| `TAB` `2` | Page 2 GRAPHS; the log view is still there when you come back to page 1 |
 | `Q` | Quit |
 
 Service commands run at once, with no confirmation, so you can restart a

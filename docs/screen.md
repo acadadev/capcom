@@ -14,9 +14,34 @@ footer is always the bottom row, however small the terminal; see
 | `GMT 342:12:45:49` | UTC as day of year : hours : minutes : seconds |
 | `REC` | On the left: this run is being recorded; `REC JOURNAL WARN` / `ALL` while the robot's journal is captured too (see [recording.md](recording.md)) |
 
+## Pages
+
+The panel has two pages; `TAB` switches, `1` and `2` pick one. The page
+names in the top border show which is on (white) and which is not (dim).
+
+| Page 1 SERVICES | Page 2 GRAPHS |
+|---|---|
+| HOST | HOST |
+| PING, PROGRAM | WIFI, LOAD, TEMP |
+| services, then the log | volts chart, amps chart |
+| STATUS | PWR / MTR lamps |
+
+The log (page 1) and the charts (page 2) take the rows the others leave.
+
+A new WARNING turns to the page that shows its cause, with
+`WARNING <cause>: PAGE n` in the footer for a few seconds: a red lamp
+(`M_AMP`, `V_LOW`, ...) to page 2; a service in red (failed, `DEAD`, or a
+health check at WARNING), `NO LINK` (ssh) or `LOS` to page 1. If the page shown has a new
+WARNING too, it stays. A WARNING that is still on (or went off for less
+than 10 s) doesn't turn the page again, so you can `TAB` away from it.
+CAUTIONs don't turn the page. The footer lists only the keys of the page shown. The
+state lamp, CAUTION / WARNING, beeps and recording work the same on both
+pages.
+
 ## Panel title
 
-`┤ CARETTA ├` on the left, and the robot's state lamp on the right:
+`┤ CARETTA ├` and the page names on the left, and the robot's state lamp on
+the right:
 
 | Lamp | Meaning |
 |---|---|
@@ -32,23 +57,23 @@ See [What sets CAUTION and NO GO](#what-sets-caution-and-no-go).
 **HOST / DOMAIN / UP / MODEL:** the ssh host, `ROS_DOMAIN_ID`, robot uptime
 (from `/proc/uptime`) and `model` from the config.
 
-**PING:** latest round trip, average and maximum of the last 30 pings, and
+**PING** (page 1): latest round trip, average and maximum of the last 30 pings, and
 loss over the last 30. The value turns orange above `ping_warn` and red above
 `ping_bad`; `NO REPLY` blinks red when the last ping got no answer. LOSS is
 orange above 0 % and red from 20 %.
 
-**WIFI:** signal in dBm, transmit bitrate in Mbit/s, and the weakest signal
+**WIFI** (page 2): signal in dBm, transmit bitrate in Mbit/s, and the weakest signal
 seen this run (`MIN`). Read with `iw dev <if> link` on the robot.
 
-**LOAD:** 1, 5 and 15 minute load average and the number of CPUs.
+**LOAD** (page 2): 1, 5 and 15 minute load average and the number of CPUs.
 
-**TEMP:** CPU temperature, Raspberry Pi throttle state (`THR`) and the
+**TEMP** (page 2): CPU temperature, Raspberry Pi throttle state (`THR`) and the
 hottest temperature seen this run (`MAX`). `THR` shows the first flag that is
 active now in orange (`UV` under-voltage, `THROT` throttled, `CAP` frequency
 capped, `HOT` soft temperature limit), or the first one that happened since
 boot in brackets, dim (`(UV)`, `(TH)`, `(CP)`, `(HT)`), or `OK`.
 
-**STATUS:** from `rosrider_interfaces/Diagnostics`: bus voltage, bus current,
+**STATUS** (page 1): from `rosrider_interfaces/Diagnostics`: bus voltage, bus current,
 the message rate (`LINK`), and the board's phase error (`PHASE`). `LINK`
 shows `LOS` (loss of signal, blinking red) when no message came for `los`
 seconds, and `ACQ` before the first one. `CMD_TIMEOUT` on the right turns
@@ -56,7 +81,7 @@ yellow (yellow text, no lamp box) when the board's command watchdog has
 fired, meaning no `cmd_vel` lately. That is normal for a robot standing
 still, so it is a notice, not an alarm: no CAUTION, no beep.
 
-**PROGRAM** (only with `program_topic`): the state string the robot's
+**PROGRAM** (page 1, only with `program_topic`): the state string the robot's
 current program latches, for example `FOLLOW FOLLOW SPEED=NORMAL TARGET=0
 SEEN`. The first word is the program, the second its mode; `IDLE` is dim,
 `STOPPING` / `ESTOP` and `LOST` are orange. It shows `-` when
@@ -64,8 +89,8 @@ nothing is publishing the topic: no program is running.
 
 ### Sparklines
 
-PING, WIFI, LOAD and TEMP each have a bar graph to the right. All four are
-the same length and share one time base: one bar per service poll (`poll`,
+PING (page 1), WIFI, LOAD and TEMP (page 2) each have a bar graph to the
+right. All four are the same length and share one time base: one bar per service poll (`poll`,
 5 s by default), the newest on the right, so bars in the same column are the
 same moment.
 
@@ -81,7 +106,7 @@ with the previous value.
 
 ## Charts
 
-**Volts:** a strip chart of the bus voltage, scaled to the range on screen,
+On page 2, below TEMP. **Volts:** a strip chart of the bus voltage, scaled to the range on screen,
 drawn with small dots (`˙` `·` `.`: one point per column, three heights per
 row), or braille with `chart: braille`. Newest on the right; the chart
 spans the time base shown in the footer: 1, 5, 10, 30 or 60 minutes
@@ -94,7 +119,7 @@ the two charts share their rows equally.
 
 ## Services
 
-Every `*_upstart` systemd service on the robot (found under `ros_dir`),
+On page 1. Every `*_upstart` systemd service on the robot (found under `ros_dir`),
 sorted by name:
 
 | Column | |
@@ -118,13 +143,13 @@ The health checks are set per service in the config: see
 
 ## Log
 
-Below the services, the last lines of the selected service's journal, live
+On page 1, below the services, the last lines of the selected service's journal, live
 (`journalctl -f` over ssh). Press `→` to show the log full height in place
 of the service list: see [operating.md](operating.md#log-view).
 
 ## Annunciator lamps
 
-The ROSRider board's status bytes, as lamps:
+On page 2, at the bottom. The ROSRider board's status bytes, as lamps:
 
 | Row | Lamp | Colour when lit |
 |---|---|---|
@@ -179,11 +204,12 @@ is the first state after start. `--no-beep` or `beep: false` turns it off.
 
 ## Short screens
 
-When the terminal is too short, capcom drops in this order:
+When the terminal is too short, capcom shrinks the middle of the page:
 
-1. the log section,
-2. the amps chart,
-3. the volts chart,
-4. rows from the end of the service list.
+- page 1: first the log section, then rows from the end of the service
+  list;
+- page 2: first the amps chart, then the volts chart, then rows from TEMP
+  upwards.
 
-The PWR and MTR lamp rows, the panel border and the footer always stay.
+HOST, the panel border and the footer always stay, and also PING, PROGRAM
+and STATUS on page 1 and the PWR and MTR lamp rows on page 2.

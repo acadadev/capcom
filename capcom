@@ -6,6 +6,9 @@ Shows each robot's ROS upstart services (over ssh, discovered from
 <ros_dir>/*_upstart.d like ~/bin/status) and its battery from
 rosrider_interfaces/Diagnostics (bus_voltage, bus_current) on the robot's
 ROS_DOMAIN_ID, with a strip chart of the bus voltage and current.
+Two pages, TAB (or 1 / 2): 1 SERVICES (ping, program, services, log,
+status), 2 GRAPHS (wifi, load, temperature, volts and amps charts, status
+lamps); HOST is on both.
 
 One robot per run:  capcom            the robot named by $ROBOT_MODEL (its name
                                       or model), else the first in the config
@@ -933,38 +936,48 @@ def service_health(robot, s, rates):
     return ('DEGRADED' if level else 'RUNNING'), level, health, reason.upper()
 
 
-def assess(robot, svc, tel):
+def assess(robot, svc, tel, causes=None):
     """-> (GO / CAUTION / NO GO / ACQ, set of levels present: 1 caution,
-    2 warning) for one robot. A robot can have cautions and warnings at once."""
+    2 warning) for one robot. A robot can have cautions and warnings at once.
+    causes, if given, is filled with {cause: (level, page)}: the page that
+    shows it, 0 SERVICES or 1 GRAPHS."""
     levels = set()
+    causes = {} if causes is None else causes
+
+    def add(level, cause, page):
+        levels.add(level)
+        causes[cause] = (max(level, causes.get(cause, (0, 0))[0]), page)
+
     acquiring = False
     if svc is None:
         acquiring = True
     elif svc['error']:
-        levels.add(2)
+        add(2, 'ssh', 0)
     else:
         if svc.get('throttled') and svc['throttled'] & 0xF:
-            levels.add(1)                   # Pi undervoltage / throttling now
+            add(1, 'thr', 1)                # Pi undervoltage / throttling now
         rates = tel['rates'] if tel else None
         for s in svc['services']:
+            cause = 'svc:' + s['name']
             if s['state'] == 'failed':
-                levels.add(2)
+                add(2, cause, 0)
             elif s['enabled'] == 'enabled' and s['state'] != 'active':
-                levels.add(1)
+                add(1, cause, 0)
             h = service_health(robot, s, rates)
             if h and h[1]:
-                levels.add(h[1])
+                add(h[1], cause, 0)
     if tel is not None:
         last = tel['last']
         if last is None or tel['age'] > float(robot['los']):
             if tel['since_start'] < float(robot['los']):
                 acquiring = True
             else:
-                levels.add(2)
+                add(2, 'los', 0)            # STATUS shows LOS
         else:
-            levels |= {sev for *_, lamps in status_rows(*last[3:5])
-                       for name, lit, sev in lamps
-                       if lit and sev and name not in NO_ALARM}
+            for *_, lamps in status_rows(*last[3:5]):
+                for name, lit, sev in lamps:
+                    if lit and sev and name not in NO_ALARM:
+                        add(sev, 'lamp:' + name, 1)
     worst = max(levels | {0})
     if worst == 0 and acquiring:
         return ACQ, levels
@@ -1793,11 +1806,14 @@ class MissionControl:
         self.logpage = 10                # log view: rows on screen (PgUp/Dn)
         self.logrows = 0                 # log view: wrapped rows last frame
         self.over = 0                    # panel rows cut on a short screen
+        self.page = 0                    # 0 services, 1 graphs (TAB, 1, 2)
+        self.tail = 1                    # panel rows below the middle
         self.confirm = None          # (kind, robot, arg): menu waiting for a key
         self.beep = defaults.get('beep', True)
         self.prev_state = {}         # robot -> last GO / CAUTION / NO GO
         self.beeps = 0               # beeps still to sound, one per frame
         self.beeped = {}             # (robot, state) -> time of last beep
+        self.warned = {}             # WARNING cause -> last time it was on
         self.msg = None              # (text, attr, until) shown in the footer
         self.rowmap = None           # (cut row, rows cut, last row) for panels
         self.volts_on = self.amps_on = True   # graphs fit on screen
@@ -1909,16 +1925,21 @@ class MissionControl:
             if k in (ord('m'), ord('M')):
                 self.mark()
                 continue
-            if self.logview:
+            if k in (9, ord('1'), ord('2')):    # TAB: next page; 1, 2: page
+                self.page = (1 - self.page if k == 9 else k - ord('1'))
+                self.msg = None              # e.g. 'WARNING M_AMP: PAGE 2'
+                continue
+            if self.logview and self.page == 0:
                 self.logview_key(k)
                 continue
+            services = self.show_services and self.page == 0
             if k in (10, 13, self.c.KEY_ENTER, self.c.KEY_RIGHT) \
-                    and self.show_services:
+                    and services:
                 if self.selected_service(self.robots[self.focus]):
                     self.logview, self.logscroll = True, 0
             if k in (ord('p'), ord('P')):
                 self.confirm = ('power', self.robots[self.focus], None)
-            if k in (ord('a'), ord('A')) and self.show_services:
+            if k in (ord('a'), ord('A')) and services:
                 self.confirm = ('all', self.robots[self.focus], None)
             if k in (ord('+'), ord('=')):
                 self.tb_idx = min(len(TIMEBASES) - 1, self.tb_idx + 1)
@@ -1927,7 +1948,8 @@ class MissionControl:
             elif k in (ord('r'), ord('R')):
                 for p in self.pollers.values():
                     p.kick.set()
-            elif k in (self.c.KEY_UP, self.c.KEY_DOWN, ord('k'), ord('j')):
+            elif k in (self.c.KEY_UP, self.c.KEY_DOWN, ord('k'), ord('j')) \
+                    and services:
                 self.move_sel(-1 if k in (self.c.KEY_UP, ord('k')) else 1)
 
     def logview_key(self, k):
@@ -1974,6 +1996,26 @@ class MissionControl:
             return
         self.beeped[(name, state)] = now
         self.beeps = max(self.beeps, 3 if state == NOGO else 1)
+
+    def follow_warnings(self, causes):
+        """A new WARNING turns to the page that shows it: lamps on page 2,
+        services, ssh and LOS on page 1. New means not on in the last 10 s,
+        so a fault that stays on, or flickers, does not keep pulling the
+        page back after TAB. If the page shown has a new one too, it stays."""
+        now = time.monotonic()
+        new = []
+        for cause, (level, page) in sorted(causes.items()):
+            if level < 2:
+                continue
+            if now - self.warned.get(cause, -1e9) > 10.0:
+                new.append((cause, page))
+            self.warned[cause] = now
+        if not new or any(page == self.page for _, page in new):
+            return
+        cause, self.page = new[0]
+        what = {'ssh': 'NO LINK', 'los': 'LOS'}.get(
+            cause, cause.partition(':')[2].upper())
+        self.say(f'WARNING {what}: PAGE {self.page + 1}', self.RED, 6)
 
     def say(self, text, attr, seconds):
         self.msg = (text, attr, time.monotonic() + seconds)
@@ -2093,8 +2135,10 @@ class MissionControl:
             tels[r['name']] = tel
             if not self.show_services:
                 svc = {'error': None, 'services': []}
-            states[r['name']], lv = assess(r, svc, tel)
+            causes = {}
+            states[r['name']], lv = assess(r, svc, tel, causes)
             self.check_escalation(r['name'], states[r['name']])
+            self.follow_warnings(causes)
             levels |= lv
 
         # header bar
@@ -2116,17 +2160,20 @@ class MissionControl:
         # footer
         tb = TIMEBASES[self.tb_idx]
         foot = [(' Q ', self.WHT), ('ABORT   ', self.DIM),
-                ('+/- ', self.WHT), (f'TIMEBASE {fmt_span(tb)}   ', self.DIM),
-                ('R ', self.WHT), ('RECYCLE   ', self.DIM)]
-        if self.show_services:
+                ('TAB ', self.WHT),
+                (('GRAPHS   ', 'SERVICES   ')[self.page], self.DIM)]
+        if self.page == 1 and self.show_battery:
+            foot += [('+/- ', self.WHT),
+                     (f'TIMEBASE {fmt_span(tb)}   ', self.DIM)]
+        foot += [('R ', self.WHT), ('RECYCLE   ', self.DIM)]
+        if self.show_services and self.page == 0:
             foot += [('↑↓ ', self.WHT), ('SERVICE   ', self.DIM),
-                     ('→ ', self.WHT), ('LOG   ', self.DIM)]
-        if self.show_services:
-            foot += [('A ', self.WHT), ('ALL   ', self.DIM)]
+                     ('→ ', self.WHT), ('LOG   ', self.DIM),
+                     ('A ', self.WHT), ('ALL   ', self.DIM)]
         if self.rec:
             foot += [('M ', self.WHT), ('MARK   ', self.DIM)]
         foot += [('P ', self.WHT), ('POWER', self.DIM)]
-        if self.logview:
+        if self.logview and self.page == 0:
             foot = [(' ← ', self.WHT), ('BACK  ', self.DIM),
                     ('↑↓ PGUP/DN ', self.WHT), ('SCROLL  ', self.DIM),
                     ('END ', self.WHT), ('FOLLOW  ', self.DIM)]
@@ -2136,6 +2183,7 @@ class MissionControl:
             foot += [('A ', self.WHT), ('ALL  ', self.DIM)]
             if self.rec:
                 foot += [('M ', self.WHT), ('MARK  ', self.DIM)]
+            foot += [('TAB ', self.WHT), ('GRAPHS', self.DIM)]
         if self.confirm is not None:
             kind, robot, arg = self.confirm
             rname = robot['name'].upper()
@@ -2176,60 +2224,60 @@ class MissionControl:
             x = self.put(h - 1, max(0, x), txt, attr)
             x += 1
 
-        # one robot, one full-width panel: fixed rows, the rest shared by
-        # the chart and the log
+        # one robot, one full-width panel on two pages, HOST on top of both.
+        # Page 1: PING, PROGRAM, the services and log, STATUS. Page 2:
+        # WIFI, LOAD, TEMP, the charts, the PWR / MTR lamps. The log
+        # (page 1) or the charts (page 2) take the rows the others leave.
         r = self.robots[0]
         avail = h - 2
-        nsvc = len((self.pollers[r['name']].result or {})
-                   .get('services') or [1]) if self.show_services else 0
         program = bool(self.bus) and bool(r.get('program_topic'))
-        fixed = self.panel_fixed_rows(nsvc, program)
-        spare = avail - fixed
-        if self.show_services:
-            ch = max(2, min(10, (spare - 1) * 2 // 5))
-            nlog = spare - 1 - ch            # 1: log separator
-            if nlog < 2:                     # short screen: no log section,
-                nlog = 0                     # its rows go to the chart
-                ch = max(2, min(10, spare))
-            else:
-                fixed += 1
+        head = 2                         # top border, HOST
+        tail = 1                         # bottom border
+        if self.page == 0:
+            head += 2 + (2 if program else 0)        # sep + PING, PROGRAM
+            tail += 2 if self.show_battery else 0    # sep + STATUS
         else:
-            ch = max(2, min(16, spare))
-            nlog = 0
-        # still too short: the graphs give way to the services list,
-        # first the amps graph (separator + rows), then the volts chart
-        self.amps_on = self.volts_on = self.show_battery
-        if self.show_battery and fixed + ch + nlog > avail:
-            self.amps_on = False
-            fixed -= 1 + AMP_ROWS
-            ch = max(2, min(10, avail - fixed - nlog))
-            if fixed + ch + nlog > avail:
-                self.volts_on = False
-                fixed -= 1                   # chart separator
-                ch = 0
-        # volts and amps charts share their rows equally; an odd row goes
-        # to the log (or to the volts chart when there is no log)
+            tail += 3 if self.show_battery else 0    # sep + PWR / MTR
+        self.tail = tail
+        nlog = ch = 0
+        self.amps_on = self.volts_on = False
         self.amp_rows = AMP_ROWS
-        if self.amps_on:
-            pool = ch + AMP_ROWS
-            self.amp_rows = max(2, pool // 2)
-            fixed += self.amp_rows - AMP_ROWS
-            ch = pool - self.amp_rows
-            if ch > self.amp_rows and nlog:
-                ch, nlog = ch - 1, nlog + 1
-        height = fixed + ch + nlog
-        if not self.volts_on:
-            height = max(height, avail)      # spare rows: pad inside the box
+        if self.page == 0:
+            mid = 0
+            if self.show_services:
+                nsvc = len((self.pollers[r['name']].result or {})
+                           .get('services') or [1])
+                mid = 2 + nsvc           # sep, header, one row each
+                spare = avail - head - tail - mid
+                if spare >= 3:           # sep, title, at least one line
+                    nlog = spare - 1
+                    mid += 1 + nlog
+        else:
+            mid = 6                      # WIFI, LOAD, TEMP: sep + line each
+            spare = avail - head - tail - mid
+            # the volts and amps charts share the rows equally (an odd row
+            # to volts); a short screen drops amps first, then volts
+            if self.show_battery and spare >= 6:
+                self.volts_on = self.amps_on = True
+                pool = spare - 2
+                self.amp_rows = pool // 2
+                ch = pool - self.amp_rows
+                mid += spare
+            elif self.show_battery and spare >= 3:
+                self.volts_on = True
+                ch = spare - 1
+                mid += spare
+        height = max(avail, head + mid + tail)
         self.nlog = nlog
 
         # the footer is the bottom row whatever the panels need: a panel
         # still taller than the screen loses rows from its middle (end of
-        # the services list), keeping its PWR / MTR status box and border
+        # the services list, or TEMP up), keeping the tail: STATUS
+        # (page 1) or the PWR / MTR lamps (page 2), and the border
         y = 1
-        keep = 4 if self.show_battery else 1    # sep, PWR, MTR, border
         over = max(0, height - avail)
         self.over = over
-        cut = max(y + 1, y + height - keep - over)
+        cut = max(y + 1, y + height - tail - over)
         self.rowmap = (cut, over, h - 2)
         try:
             self.draw_panel(y, 0, w, ch, height, 0, r,
@@ -2243,16 +2291,6 @@ class MissionControl:
         scr.noutrefresh()
         self.c.doupdate()
 
-    def panel_fixed_rows(self, nsvc, program=False):
-        rows = 11  # top, info, ping / wifi / load / temp (sep + line each), bottom
-        if program:
-            rows += 2          # program separator + line
-        if self.show_battery:
-            rows += 4 + 1 + AMP_ROWS + 2  # seps, readout, amps, status
-        if self.show_services:
-            rows += 2 + nsvc   # separator, header
-        return rows
-
     def draw_panel(self, y0, x0, pw, ch, height, idx, robot, state, tel, tb):
         ix, ex = x0 + 2, x0 + pw - 2      # inner start / end (exclusive)
         iw = ex - ix
@@ -2265,7 +2303,11 @@ class MissionControl:
         self.segs(y, x0 + 2, [
             ('┤ ', frame),
             (robot['name'].upper(),
-             self.LAMP[GO] if focused else self.WHT), (' ├', frame)],
+             self.LAMP[GO] if focused else self.WHT), (' ├', frame),
+            ('─', frame)] + [
+            p for k, name in enumerate(('1 SERVICES', '2 GRAPHS'))
+            for p in ((f' {name} ', self.WHT if k == self.page
+                       else self.DIM),)],
             ex)
         lamp_txt = f' {state} '
         if state == NOGO and not self.blink():
@@ -2305,42 +2347,39 @@ class MissionControl:
                    (str(robot.get('model', '-')).upper(), self.GRN_B)], ex)
         y += 1
 
-        # ping latency
-        sep(y)
-        y += 1
-        side(y)
-        self.draw_ping(y, ix, ex, robot)
-        y += 1
-
-        # wifi, system load, temperature: one section each
-        for draw in (self.draw_wifi, self.draw_load, self.draw_temp):
+        if self.page == 0:               # ping latency
             sep(y)
             y += 1
             side(y)
-            draw(y, ix, ex, poller)
+            self.draw_ping(y, ix, ex, robot)
             y += 1
+            if self.bus and robot.get('program_topic'):
+                sep(y)
+                y += 1
+                side(y)
+                self.draw_program(y, ix, ex, tel)
+                y += 1
 
-        if self.show_battery:
-            sep(y)
-            y += 1
-            y = self.draw_power(y, ix, ex, iw, ch, robot, tel, tb, side, sep)
+        if self.page == 1:
+            # wifi, system load, temperature: one section each
+            for draw in (self.draw_wifi, self.draw_load, self.draw_temp):
+                sep(y)
+                y += 1
+                side(y)
+                draw(y, ix, ex, poller)
+                y += 1
+            if self.volts_on:
+                y = self.draw_charts(y, ix, ex, iw, ch, robot, tel, tb,
+                                     side, sep)
 
-        if self.bus and robot.get('program_topic'):
-            sep(y)
-            y += 1
-            side(y)
-            self.draw_program(y, ix, ex, tel)
-            y += 1
-
-        if self.show_services:
+        if self.show_services and self.page == 0:
             sep(y)
             y += 1
             sel = self.selected_service(robot)
-            tail = 3 if self.show_battery else 0         # status box below
             if self.logview and sel:
-                # everything down to the status box; rows a short screen
-                # cuts are taken off here, so the newest lines stay
-                nrows = max(1, y0 + height - 1 - tail - y - self.over)
+                # everything down to the tail; rows a short screen cuts
+                # are taken off here, so the newest lines stay
+                nrows = max(1, y0 + height - self.tail - y - self.over)
                 self.draw_logview(y, ix, ex, robot, side, nrows, sel,
                                   tel['rates'] if tel else None)
                 y += nrows
@@ -2353,16 +2392,23 @@ class MissionControl:
             if self.nlog and not self.logview:
                 sep(y)
                 y += 1
-                tail = 3 if self.show_battery else 0     # status box below
-                nrows = max(self.nlog, y0 + height - 1 - tail - y)  # pad
+                nrows = max(self.nlog, y0 + height - self.tail - y)  # pad
                 self.draw_log(y, ix, ex, robot, side, nrows,
                               sel['unit'].upper() if sel else '')
                 y += nrows
 
-        while y < y0 + height - 1 - (3 if self.show_battery else 0):
-            side(y)                      # pad to the common panel height
+        while y < y0 + height - self.tail:
+            side(y)                      # pad down to the tail
             y += 1
-        if self.show_battery:
+
+        # the tail: STATUS (page 1) or the lamps (page 2)
+        if self.page == 0 and self.show_battery:
+            sep(y)
+            y += 1
+            side(y)
+            self.draw_readout(y, ix, ex, robot, tel)
+            y += 1
+        if self.page == 1 and self.show_battery:
             sep(y)
             y += 1
             y = self.draw_status(y, ix, ex, robot, tel, side)
@@ -2561,14 +2607,12 @@ class MissionControl:
         top = max([c[0] for c in cells if isinstance(c, tuple)] + [1.0])
         self.spark(y, ix + self.GRAPH_COL, ex, cells, top)
 
-    def draw_power(self, y, ix, ex, iw, ch, robot, tel, tb, side, sep):
+    def draw_readout(self, y, ix, ex, robot, tel):
+        """STATUS line, on the same grid as HOST / PING / LOAD:
+        STATUS | volts @7 | amps @17 | LINK @27 | PHASE @47 | CMD_TIMEOUT"""
         last = tel['last'] if tel else None
         los = (tel is not None and (last is None
                                     or tel['age'] > float(robot['los'])))
-
-        # readout on the same grid as HOST / PING / LOAD:
-        #   STATUS | volts @7 | amps @17 | LINK @27 | PHASE @47 | CMD_TIMEOUT
-        side(y)
         if tel is None:
             self.put(y, ix, f'TELEMETRY UNAVAILABLE: {self.ros_error}'.upper(),
                      self.RED, ex)
@@ -2596,10 +2640,9 @@ class MissionControl:
             lamp = 'CMD_TIMEOUT'
             self.put(y, ex - len(lamp), lamp,
                      self.YEL if tmo and not los else self.DIM, ex)
-        y += 1
-        if not self.volts_on:                # short screen: readout only
-            return y
 
+    def draw_charts(self, y, ix, ex, iw, ch, robot, tel, tb, side, sep):
+        """Page 2: the volts strip chart, then the amps line graph"""
         # strip chart
         sep(y)
         y += 1
