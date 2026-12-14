@@ -17,7 +17,9 @@ Not on ROSRider? With `--no-battery`, the services (with their process
 checks), link and computer panels work for any ROS 2 robot whose nodes run
 as systemd services.
 
-![capcom watching caretta](docs/img/capcom.png)
+![capcom watching duckiebot, page 1 SERVICES](docs/img/capcom.png)
+
+![page 2 GRAPHS](docs/img/graphs.png)
 
 ## What it shows
 

@@ -1,6 +1,8 @@
 # The screen
 
-![capcom](img/capcom.png)
+![capcom, page 1 SERVICES](img/capcom.png)
+
+![capcom, page 2 GRAPHS](img/graphs.png)
 
 The screen has a header bar, one panel for the robot, and a footer. The
 footer is always the bottom row, however small the terminal; see
