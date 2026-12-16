@@ -131,7 +131,16 @@ sorted by name:
 | ENABLED | `ENABLED`, `DISABLED`, ... (`MISSING` in red) |
 | STATUS | systemd state, or for checked services `RUNNING`, `DEGRADED`, `DEAD` |
 | HEALTH | Measured rate (`10.0 HZ`; grey `0.0 HZ` on a topic with `alarm: false`), `READY` / `NO REPLY` for a node check, `...` while measuring, `-` with no check |
+| CPU | CPU the whole service used since the last poll (5 s): every process and thread in its systemd unit. 100% is one full core, so a 4-core Pi can show up to 400%. `-` on the first poll, after the service restarted, and for services not running |
+| MEM | Memory the service holds now (its cgroup's `memory.current`, the same number `systemctl status` shows; it includes file cache the service read) |
 | SINCE | When the service started, or the reason it is DEGRADED / DEAD |
+
+CPU and MEM come from the counters the kernel keeps for each systemd unit
+(`/sys/fs/cgroup/.../cpu.stat` and `memory.current`), read in the same
+poll with shell builtins only: about 3 ms of robot CPU per poll for 8
+services, no extra ssh. The percent is worked out on this computer from
+two polls and the robot's uptime, so a slow ssh doesn't skew it. They are
+shown only, never an alarm.
 
 The heart `♥` at the right of the header is the robot's heartbeat: red and
 steady while idle, beating (blinking) while a service poll is on the air,

@@ -157,7 +157,7 @@ for d in "%(ros_dir)s"/*_upstart.d; do
     u=$(basename "$d" .d)
     echo "@unit=$u"
     echo "Enabled=$(systemctl is-enabled "$u" 2>/dev/null)"
-    systemctl show "$u" -p ActiveState,SubState,MainPID,ActiveEnterTimestamp 2>/dev/null
+    systemctl show "$u" -p ActiveState,SubState,MainPID,ActiveEnterTimestamp,ActiveEnterTimestampMonotonic 2>/dev/null
     # processes in the unit's cgroup: executable name, or script for python
     # (only for running units; disabled / stopped ones are skipped)
     procs=""
@@ -173,6 +173,15 @@ for d in "%(ros_dir)s"/*_upstart.d; do
         done
     fi
     echo "Procs=$procs"
+    # CPU time and memory of the whole unit (every process and thread in
+    # its cgroup), read with shell builtins only: no process per file
+    if [ -n "$cg" ] && [ -r "/sys/fs/cgroup$cg/cpu.stat" ]; then
+        while read -r k v; do
+            [ "$k" = usage_usec ] && { echo "CpuUsec=$v"; break; }
+        done < "/sys/fs/cgroup$cg/cpu.stat"
+        { read -r m < "/sys/fs/cgroup$cg/memory.current" && \
+            echo "MemBytes=$m"; } 2>/dev/null
+    fi
 done
 echo "@uptime=$(cut -d' ' -f1 /proc/uptime)"
 echo "@load=$(cut -d' ' -f1-3 /proc/loadavg) $(nproc 2>/dev/null)"
@@ -269,6 +278,15 @@ def fetch_services(robot):
         s['state'] = s.get('ActiveState') or 'unknown'
         s['since'] = '-'
         s['pid'] = '-'
+        # cgroup counters: CPU microseconds so far, memory bytes now;
+        # s['cpu'] (percent of one core) needs two polls: see add_cpu()
+        for key, field in (('cpu_usec', 'CpuUsec'), ('mem', 'MemBytes'),
+                           ('enter_us', 'ActiveEnterTimestampMonotonic')):
+            try:
+                s[key] = int(s.get(field, ''))
+            except ValueError:
+                s[key] = None
+        s['cpu'] = None
         if s['state'] in ('active', 'activating'):
             if s.get('MainPID', '0') != '0':
                 s['pid'] = s['MainPID']
@@ -282,6 +300,50 @@ def fetch_services(robot):
                 except ValueError:
                     pass
     return res
+
+
+def add_cpu(res, prev):
+    """CPU of each service in percent of one core (100 = one full core),
+    from the change in its cgroup's CPU time since the poll before, over
+    the change in the robot's uptime (the robot's clock: slow ssh doesn't
+    skew it). A service that restarted (counter went back) gets None."""
+    if res['error'] or prev is None or prev['error'] \
+            or res['uptime'] is None or prev['uptime'] is None:
+        return
+    dt = res['uptime'] - prev['uptime']
+    if dt <= 0:
+        return
+    before = {s['unit']: s.get('cpu_usec') for s in prev['services']}
+    for s in res['services']:
+        a, b = before.get(s['unit']), s.get('cpu_usec')
+        if a is not None and b is not None and b >= a:
+            s['cpu'] = (b - a) / 1e6 / dt * 100.0
+
+
+def cpu_since_start(res):
+    """--once has one poll only: CPU averaged since the service started"""
+    if res['error'] or res['uptime'] is None:
+        return
+    for s in res['services']:
+        if s.get('cpu_usec') is not None and s.get('enter_us'):
+            dt = res['uptime'] - s['enter_us'] / 1e6
+            if dt > 0:
+                s['cpu'] = s['cpu_usec'] / 1e6 / dt * 100.0
+
+
+def fmt_cpu(v):
+    """percent of one core in 5 characters: ' 2.5%', ' 37%', '212%'"""
+    if v is None:
+        return '    -'
+    return f'{v:4.1f}%' if v < 9.95 else f'{min(v, 9999):4.0f}%'
+
+
+def fmt_mem(b):
+    """bytes in 5 characters: '  74M', '1.2G'"""
+    if b is None:
+        return '    -'
+    mb = b / 1048576
+    return f'{mb:4.0f}M' if mb < 999.5 else f'{mb / 1024:4.1f}G'
 
 
 def resolve_host(host):
@@ -602,7 +664,9 @@ class ServicePoller:
         while not self.stop.is_set():
             t0 = time.monotonic()
             self.busy = True
-            self.result = fetch_services(self.robot)
+            res = fetch_services(self.robot)
+            add_cpu(res, self.result)
+            self.result = res
             now = time.monotonic()
             self.loads.append((now, self.result['load'][0]
                                if self.result['load'] else None))
@@ -1223,8 +1287,10 @@ def run_once(robots, defaults, ros_ok, no_services, no_battery,
                                f'{robot["ros_dir"]}{N}')
                 else:
                     nw = name_width(svc)
+                    cpu_since_start(svc)
                     out.append(f'  {B}{"SERVICE":<{nw}} {"ENABLED":<9} '
-                               f'{"STATE":<12} {"PID":<8} SINCE{N}')
+                               f'{"STATE":<12} {"PID":<8} {"CPU*":>5} '
+                               f'{"MEM":>5} SINCE{N}')
                     for s in svc['services']:
                         h = service_health(robot, s, None)   # processes only
                         if h:
@@ -1234,7 +1300,10 @@ def run_once(robots, defaults, ros_ok, no_services, no_battery,
                         why = f'  {R}{h[3]}{N}' if h and h[3] else ''
                         out.append(f'  {s["name"].upper():<{nw}} '
                                    f'{col_state(s["enabled"])} {st} '
-                                   f'{s["pid"]:<8} {s["since"]}{why}')
+                                   f'{s["pid"]:<8} {fmt_cpu(s["cpu"])} '
+                                   f'{fmt_mem(s["mem"])} {s["since"]}{why}')
+                    out.append(f'  {D}CPU* AVERAGE SINCE THE SERVICE '
+                               f'STARTED, 100% = ONE CORE{N}')
             if log_lines:
                 lv_col = {'E': R, 'F': R, 'W': Y, 'I': G, 'D': D}
                 out.append(f'  {B}LOG {robot["log_service"].upper()}'
@@ -1678,6 +1747,10 @@ class Recorder:
             svcs.append({'name': s['name'], 'enabled': s['enabled'],
                          'state': s['state'], 'since': s['since'],
                          'pid': s['pid'], 'procs': s['procs'],
+                         'cpu_pct': None if s.get('cpu') is None
+                         else round(s['cpu'], 1),
+                         'mem_mb': None if s.get('mem') is None
+                         else round(s['mem'] / 1048576, 1),
                          'health': h[0] if h else None,
                          'reason': h[3] if h else None})
         thr = res.get('throttled')
@@ -2817,7 +2890,7 @@ class MissionControl:
         side(y)
         nw = name_width(svc)
         hdr = (f'  {"SERVICE":<{nw}} {"ENABLED":<9} {"STATUS":<12} '
-               f'{"HEALTH":<9} SINCE')
+               f'{"HEALTH":<9} {"CPU":>5} {"MEM":>5}  SINCE')
         self.put(y, ix, hdr, self.WHT, ex)
         if poller:
             self.antenna(y, ex, poller, svc)
@@ -2882,6 +2955,11 @@ class MissionControl:
                 (f'{s["name"].upper():<{nw}}', name_attr), (' ', 0),
                 (f'{s["enabled"].upper():<9} ', word_attr(s['enabled'])),
                 status, hz_part,
+                # CPU: 100% = one core, over the last poll; MEM now
+                (fmt_cpu(s.get('cpu')) + ' ',
+                 self.GRN if s.get('cpu') is not None else self.DIM),
+                (fmt_mem(s.get('mem')) + '  ',
+                 self.GRN if s.get('mem') is not None else self.DIM),
                 (reason, lvl_attr[lvl]) if reason else
                 (s['since'], self.GRN if on else self.DIM)], ex)
             y += 1

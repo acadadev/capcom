@@ -122,7 +122,8 @@ Columns are empty when there was no data, so gaps show.
 One JSON object per service poll (every `poll`, 5 s): `ssh_error`,
 `uptime_s`, `load`, `ncpu`, `temp_c`, `throttled` (hex),
 `wifi_dbm`, `wifi_mbit`, `clock_offset_s`, `services` (name, enabled,
-state, since, pid, processes found, health and reason) and `rates_hz` (every
+state, since, pid, processes found, `cpu_pct` (100 = one core, over the
+last poll), `mem_mb`, health and reason) and `rates_hz` (every
 checked topic's rate, and `READY` / `NO REPLY` for checked nodes).
 
 `clock_offset_s` is the robot's clock minus this computer's, to about 10

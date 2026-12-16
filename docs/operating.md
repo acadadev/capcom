@@ -130,7 +130,8 @@ Enabled services start again at the next boot.
 ## --once report
 
 `capcom --once` prints the same information as text: state, gauges,
-telemetry, lamps and services, and exits. Add `--log SERVICE` to print the
+telemetry, lamps and services, and exits. With one poll only, its `CPU*`
+column is the service's average since it started, not the last 5 s. Add `--log SERVICE` to print the
 last lines of a service's log too:
 
 ```bash
