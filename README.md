@@ -21,6 +21,8 @@ as systemd services.
 
 ![page 2 GRAPHS](docs/img/graphs.png)
 
+![page 3 EVENTS](docs/img/events.png)
+
 ## What it shows
 
 - **GO / CAUTION / NO GO** for the robot, with a master **CAUTION** and

@@ -4,6 +4,8 @@
 
 ![capcom, page 2 GRAPHS](img/graphs.png)
 
+![capcom, page 3 EVENTS](img/events.png)
+
 The screen has a header bar, one panel for the robot, and a footer. The
 footer is always the bottom row, however small the terminal; see
 [Short screens](#short-screens).
