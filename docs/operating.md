@@ -42,8 +42,9 @@ when capcom ends, even after a crash. `--once` takes no lock.
 | Key | |
 |---|---|
 | `Q` | Quit. `Esc` does not quit |
-| `TAB` | Other page: 1 SERVICES / 2 GRAPHS (see [screen.md](screen.md#pages)); a new WARNING turns to its page by itself |
-| `1` `2` | Page 1 SERVICES, page 2 GRAPHS |
+| `TAB` `Shift-TAB` | Next / previous page: 1 SERVICES, 2 GRAPHS, 3 EVENTS (see [screen.md](screen.md#pages)); a new WARNING turns to its page by itself, except from page 3 |
+| `1` `2` `3` | Page 1 SERVICES, page 2 GRAPHS, page 3 EVENTS |
+| `↑` `↓` `PgUp` `PgDn` `Home` `End` | Scroll the events; `End` follows new ones (page 3) |
 | `↑` `↓` (`k` `j`) | Select a service (page 1) |
 | `→` (`⏎`) | Log view for the selected service (page 1) |
 | `+` `-` | Chart time base: 1, 5, 10, 30, 60 minutes (page 2) |
@@ -75,7 +76,7 @@ the rows. The title shows the unit, its state, and `FOLLOWING` or
 | `A` | All-services menu |
 | `M` | Mark |
 | `P` | Power menu |
-| `TAB` `2` | Page 2 GRAPHS; the log view is still there when you come back to page 1 |
+| `TAB` `2` `3` | Page 2 GRAPHS or 3 EVENTS; the log view is still there when you come back to page 1 |
 | `Q` | Quit |
 
 Service commands run at once, with no confirmation, so you can restart a

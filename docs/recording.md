@@ -45,6 +45,8 @@ host, domain and model, and whether the journal is captured.
 ## events.log
 
 One line per change, never a repeat. This is the timeline to read first.
+Page 3 EVENTS shows the same lines live ([screen.md](screen.md#events)),
+also with `--no-record`.
 
 ```
 2026-12-14 16:33:01.050 STATE    ROBOT: CAUTION

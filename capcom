@@ -6,9 +6,10 @@ Shows each robot's ROS upstart services (over ssh, discovered from
 <ros_dir>/*_upstart.d like ~/bin/status) and its battery from
 rosrider_interfaces/Diagnostics (bus_voltage, bus_current) on the robot's
 ROS_DOMAIN_ID, with a strip chart of the bus voltage and current.
-Two pages, TAB (or 1 / 2): 1 SERVICES (ping, program, services, log,
-status), 2 GRAPHS (wifi, load, temperature, volts and amps charts, status
-lamps); HOST is on both.
+Three pages, TAB (or 1 / 2 / 3): 1 SERVICES (ping, program, services,
+log, status), 2 GRAPHS (wifi, load, temperature, volts and amps charts,
+status lamps), 3 EVENTS (this run's event log, as events.log has it);
+HOST is on all three.
 
 One robot per run:  capcom            the robot named by $ROBOT_MODEL (its name
                                       or model), else the first in the config
@@ -1104,30 +1105,85 @@ def plot_rows(values, cw, ch, lo, hi, style):
             for row in bits]
 
 
-def line_chart(values, cw, ch, style, min_span=0.05):
-    """Plain line plot (no colouring) of per-column values, scaled to fit.
-    -> None or dict(rows=[str], lo, hi)"""
-    present = [v for v in values if v is not None]
-    if not present:
-        return None
-    lo, hi = min(present), max(present)
+def fit_range(lo, hi, min_span, floor=None):
+    """Axis limits that show lo..hi: at least min_span wide, 10% padding"""
     if hi - lo < min_span:
         mid = (hi + lo) / 2
         lo, hi = mid - min_span / 2, mid + min_span / 2
     pad = (hi - lo) * 0.1
-    lo, hi = max(0.0, lo - pad), hi + pad
+    lo, hi = lo - pad, hi + pad
+    return (lo if floor is None else max(floor, lo)), hi
+
+
+class ChartScale:
+    """Axis limits of a strip chart that don't hop. Fitting the limits to
+    what is on screen every frame moves the whole trace whenever a dip
+    enters or leaves the window, or noise crosses the edge of a tight
+    range. Here the limits are rounded out to `step` and widen at once when
+    a point falls outside (nothing is cut off). They narrow only when the
+    fit is more than one step tighter (noise at the edge moves nothing),
+    and then glide to it, settling in about SCALE_SETTLE seconds."""
+
+    def __init__(self, min_span, step, floor=None):
+        self.min_span, self.step, self.floor = min_span, step, floor
+        self.lo = self.hi = self.t = self.key = None
+        self.gliding = [False, False]    # lo, hi narrowing toward the fit
+
+    def __call__(self, dlo, dhi, key=None):
+        """dlo, dhi: the data on screen; key: a new one (time base, chart
+        size) starts over. -> (lo, hi)"""
+        lo, hi = fit_range(dlo, dhi, self.min_span, self.floor)
+        lo = math.floor(lo / self.step + 1e-9) * self.step
+        hi = math.ceil(hi / self.step - 1e-9) * self.step
+        now = time.monotonic()
+        if self.lo is None or key != self.key:
+            self.lo, self.hi, self.t, self.key = lo, hi, now, key
+            self.gliding = [False, False]
+            return lo, hi
+        k = 1.0 - math.exp(-(now - self.t) / (SCALE_SETTLE / 4))
+        self.t = now
+        cur = [self.lo, self.hi]
+        for i, (fit, sign) in enumerate(((lo, 1), (hi, -1))):
+            gap = (fit - cur[i]) * sign  # > 0: the fit is tighter
+            if gap <= 0:                 # outside: widen at once
+                cur[i], self.gliding[i] = fit, False
+            elif self.gliding[i] or gap > self.step * 1.5:
+                self.gliding[i] = True
+                cur[i] += (fit - cur[i]) * k
+                if abs(fit - cur[i]) < self.step * 0.02:
+                    cur[i], self.gliding[i] = fit, False
+        self.lo, self.hi = cur
+        return self.lo, self.hi
+
+
+def line_chart(values, cw, ch, style, min_span=0.05, scale=None,
+               key=None):
+    """Plain line plot (no colouring) of per-column values, scaled to fit
+    (or by scale, a ChartScale). -> None or dict(rows=[str], lo, hi)"""
+    present = [v for v in values if v is not None]
+    if not present:
+        return None
+    if scale:
+        lo, hi = scale(min(present), max(present), key)
+    else:
+        lo, hi = fit_range(min(present), max(present), min_span, 0.0)
     return {'rows': plot_rows(values, cw, ch, lo, hi, style),
             'lo': lo, 'hi': hi}
 
 
-def build_chart(robot, buckets, now, span, cw, ch, arows=AMP_ROWS):
-    """-> None or dict(rows=[[ (char, level) ]], lo, hi, amps=[A|None], imax)"""
+def build_chart(robot, buckets, now, span, cw, ch, arows=AMP_ROWS,
+                vscale=None, ascale=None):
+    """vscale, ascale: ChartScale for volts and amps (None: fit to the data)
+    -> None or dict(rows=[[ (char, level) ]], lo, hi, amps=[A|None], imax)"""
     style = robot.get('chart', 'dots')
     per = chart_cols(style)
     ncols = cw * per
     bmap = {b[0]: b for b in buckets}
     step = span / ncols
-    start = now - span
+    # columns on a grid fixed to the clock: a column takes the same seconds
+    # every frame, so its value changes only when its data does, and the
+    # trace moves left a whole column at a time
+    start = math.floor(now / step) * step + step - span
     volts, amps = [None] * ncols, [None] * ncols
     for j in range(ncols):
         a = start + j * step
@@ -1146,17 +1202,16 @@ def build_chart(robot, buckets, now, span, cw, ch, arows=AMP_ROWS):
     if not present:
         return None
 
-    lo, hi = min(present), max(present)
-    if hi - lo < 0.2:
-        mid = (hi + lo) / 2
-        lo, hi = mid - 0.1, mid + 0.1
-    pad = (hi - lo) * 0.1
-    lo, hi = lo - pad, hi + pad
+    if vscale:
+        lo, hi = vscale(min(present), max(present), (span, cw, ch))
+    else:
+        lo, hi = fit_range(min(present), max(present), 0.2)
 
     rows = [[(c, 0) for c in row]                 # (char, colour level)
             for row in plot_rows(volts, cw, ch, lo, hi, style)]
 
-    amps_line = line_chart(amps, cw, arows, style)
+    amps_line = line_chart(amps, cw, arows, style, scale=ascale,
+                           key=(span, cw, arows))
     cell_amps = []
     for c in range(cw):
         xs = [a for a in amps[per * c:per * c + per] if a is not None]
@@ -1337,6 +1392,8 @@ FLAP_N, FLAP_SEC = 4, 10.0     # more changes than FLAP_N in FLAP_SEC: folded
 TRANSACTIONS_MAX = 10 << 20    # bytes; then transactions.log -> .log.1
 MARK_JOURNAL_MIN = 10          # minutes of service journal in a mark
 MARK_JOURNAL_LINES = 5000      # at most, from the end
+EVENTS_KEEP = 5000             # event lines kept in memory for page 3
+SCALE_SETTLE = 30.0            # s: a chart's scale narrows to fit in this
 EVENT_KIND = {'state': 'STATE', 'svc': 'SERVICE', 'lamp': 'LAMP',
               'drive': 'LAMP', 'cmd': 'LAMP', 'link': 'LINK', 'ssh': 'SSH',
               'ping': 'PING', 'thr': 'PI', 'program': 'PROGRAM'}
@@ -1558,17 +1615,80 @@ done
 '''
 
 
-class Recorder:
-    """Writes one capcom run's session folder, transactions.log and marks."""
+class EventLog:
+    """What happened in this run, one line each: the changes capcom sees
+    on the robot (robot_facts), the commands it sent and their results,
+    marks. Kept in memory for page 3 EVENTS, recording or not; a Recorder
+    also writes every line to events.log, the same text."""
 
-    def __init__(self, robot, argv, config, journal, show_services):
-        self.robot = robot
+    def __init__(self):
         self.lock = threading.Lock()
-        self.error = None             # first write error, shown once
-        self.facts = {}               # key -> value last written
+        self.lines = deque(maxlen=EVENTS_KEEP)
+        self.sink = None              # line -> None: the Recorder's file
+        self.facts = {}               # key -> value last logged
         self.labels = {}
         self.changes = {}             # key -> deque of change times
         self.flapping = {}            # key -> [changes, t first]
+
+    def event(self, kind, text):
+        line = f'{wall()} {kind:<8} {text}'
+        with self.lock:
+            self.lines.append(line)
+            if self.sink:
+                self.sink(line + '\n')
+
+    def tail(self):
+        with self.lock:
+            return list(self.lines)
+
+    def update(self, facts):
+        """Log what changed since the last call. A value that flips more
+        than FLAP_N times in FLAP_SEC is folded into one line, and one more
+        when it has settled."""
+        now = time.monotonic()
+        for key, (label, val) in facts.items():
+            kind = EVENT_KIND.get(key.split(':')[0], key.upper())
+            self.labels[key] = (kind, label)
+            old = self.facts.get(key)
+            if old == val:
+                continue
+            self.facts[key] = val
+            if old is None:              # first value; lamps that are off
+                if val != 'off':         # aren't worth a line each
+                    self.event(kind, f'{label}: {val}')
+                continue
+            hist = self.changes.setdefault(key, deque())
+            hist.append(now)
+            while hist and hist[0] < now - FLAP_SEC:
+                hist.popleft()
+            if key in self.flapping:
+                self.flapping[key][0] += 1
+            elif len(hist) > FLAP_N:
+                self.flapping[key] = [len(hist), hist[0]]
+                self.event(kind, f'{label}: FLAPPING, {len(hist)} changes in '
+                           f'{FLAP_SEC:g} s, now {val} (folded until it '
+                           'settles)')
+            else:
+                self.event(kind, f'{label}: {old} -> {val}')
+        for key, (n, t0) in list(self.flapping.items()):
+            hist = self.changes[key]
+            while hist and hist[0] < now - FLAP_SEC:
+                hist.popleft()
+            if not hist:
+                kind, label = self.labels[key]
+                self.event(kind, f'{label}: settled after {n} changes in '
+                           f'{now - t0 - FLAP_SEC:.0f} s, now {self.facts[key]}')
+                del self.flapping[key]
+
+
+class Recorder:
+    """Writes one capcom run's session folder, transactions.log and marks."""
+
+    def __init__(self, robot, log, argv, config, journal, show_services):
+        self.robot = robot
+        self.log = log                # EventLog: its lines go to events.log
+        self.lock = threading.Lock()
+        self.error = None             # first write error, shown once
         self.poll_t = None            # last poll written to polls.jsonl
         self.tel_sec = None           # last second written to telemetry.csv
         self.marks = 0
@@ -1605,6 +1725,7 @@ class Recorder:
                        'ping_ms\n')
         self.polls = open(os.path.join(self.dir, 'polls.jsonl'), 'a',
                           buffering=1)
+        log.sink = self._event_line
         with open(os.path.join(self.dir, 'session.txt'), 'w') as f:
             f.write(f'start     {wall()}\n'
                     f'capcom    {capcom_version()} (pid {os.getpid()})\n'
@@ -1654,56 +1775,20 @@ class Recorder:
             if self.error is None:
                 self.error = str(e)
 
-    def event(self, kind, text):
+    def _event_line(self, line):
         with self.lock:
-            self._write(self.events, f'{wall()} {kind:<8} {text}\n')
+            self._write(self.events, line)
+
+    def event(self, kind, text):
+        self.log.event(kind, text)
 
     def transaction(self, what, text):
         """a command capcom sent, or its result: transactions.log (all runs)
-        and this session's events.log"""
+        and the event log (this session's events.log)"""
         with self.lock:
             self._write(self.trans, f'{wall()} {self.robot["name"]:<10} '
                                     f'{what:<6} {text}\n')
-            self._write(self.events, f'{wall()} {what:<8} {text}\n')
-
-    def update(self, facts):
-        """Write what changed since the last call to events.log. A value
-        that flips more than FLAP_N times in FLAP_SEC is folded into one
-        line, and one more when it has settled."""
-        now = time.monotonic()
-        for key, (label, val) in facts.items():
-            kind = EVENT_KIND.get(key.split(':')[0], key.upper())
-            self.labels[key] = (kind, label)
-            old = self.facts.get(key)
-            if old == val:
-                continue
-            self.facts[key] = val
-            if old is None:              # first value; lamps that are off
-                if val != 'off':         # aren't worth a line each
-                    self.event(kind, f'{label}: {val}')
-                continue
-            hist = self.changes.setdefault(key, deque())
-            hist.append(now)
-            while hist and hist[0] < now - FLAP_SEC:
-                hist.popleft()
-            if key in self.flapping:
-                self.flapping[key][0] += 1
-            elif len(hist) > FLAP_N:
-                self.flapping[key] = [len(hist), hist[0]]
-                self.event(kind, f'{label}: FLAPPING, {len(hist)} changes in '
-                           f'{FLAP_SEC:g} s, now {val} (folded until it '
-                           'settles)')
-            else:
-                self.event(kind, f'{label}: {old} -> {val}')
-        for key, (n, t0) in list(self.flapping.items()):
-            hist = self.changes[key]
-            while hist and hist[0] < now - FLAP_SEC:
-                hist.popleft()
-            if not hist:
-                kind, label = self.labels[key]
-                self.event(kind, f'{label}: settled after {n} changes in '
-                           f'{now - t0 - FLAP_SEC:.0f} s, now {self.facts[key]}')
-                del self.flapping[key]
+        self.log.event(what, text)
 
     def telemetry(self, tel, pings):
         """one telemetry.csv row per whole second gone by"""
@@ -1826,6 +1911,7 @@ class Recorder:
         if self.journal:
             self.journal.close()
         self.transaction('QUIT', 'capcom quit')
+        self.log.sink = None
         with self.lock:
             for f in (self.events, self.trans, self.tel, self.polls):
                 try:
@@ -1835,11 +1921,13 @@ class Recorder:
 
 
 class RecordLoop:
-    """Feeds the recorder once a second from what capcom already has."""
+    """Feeds the event log, and the recorder when recording, once a second
+    from what capcom already has."""
 
-    def __init__(self, rec, poller, listener, pinger):
-        self.rec, self.poller = rec, poller
-        self.listener, self.pinger = listener, pinger
+    def __init__(self, robot, log, rec, poller, listener, pinger):
+        self.robot, self.log, self.rec = robot, log, rec
+        self.poller, self.listener, self.pinger = poller, listener, pinger
+        self.error = None
         self.stop = threading.Event()
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -1849,12 +1937,16 @@ class RecordLoop:
                 svc = self.poller.result if self.poller else None
                 tel = self.listener.snapshot() if self.listener else None
                 pings = list(self.pinger.samples) if self.pinger else None
-                self.rec.poll(svc, tel)
-                self.rec.update(robot_facts(self.rec.robot, svc, tel, pings))
-                self.rec.telemetry(tel, pings)
+                if self.rec:
+                    self.rec.poll(svc, tel)
+                self.log.update(robot_facts(self.robot, svc, tel, pings))
+                if self.rec:
+                    self.rec.telemetry(tel, pings)
             except Exception as e:  # noqa: BLE001  keep the console running
-                if self.rec.error is None:
-                    self.rec.error = f'recorder: {e}'
+                if self.error is None:
+                    self.error = f'events: {e}'
+                    if self.rec and self.rec.error is None:
+                        self.rec.error = self.error
 
 
 # --------------------------------------------------------------------------- #
@@ -1862,9 +1954,10 @@ class RecordLoop:
 
 class MissionControl:
     def __init__(self, scr, robots, defaults, bus, pollers, pingers, logs,
-                 ros_error, show_services, show_battery, recorder=None):
+                 ros_error, show_services, show_battery, log, recorder=None):
         import curses
         self.c = curses
+        self.log = log                   # EventLog: page 3
         self.rec = recorder              # None: not recording
         self.rec_error = None            # recording error already shown
         self.scr = scr
@@ -1879,7 +1972,10 @@ class MissionControl:
         self.logpage = 10                # log view: rows on screen (PgUp/Dn)
         self.logrows = 0                 # log view: wrapped rows last frame
         self.over = 0                    # panel rows cut on a short screen
-        self.page = 0                    # 0 services, 1 graphs (TAB, 1, 2)
+        self.page = 0                    # 0 services, 1 graphs, 2 events
+        self.evscroll = 0                # events: rows up from the newest
+        self.evpage = 10                 # events: rows on screen (PgUp/Dn)
+        self.evrows = 0                  # events: wrapped rows last frame
         self.tail = 1                    # panel rows below the middle
         self.confirm = None          # (kind, robot, arg): menu waiting for a key
         self.beep = defaults.get('beep', True)
@@ -1891,6 +1987,8 @@ class MissionControl:
         self.rowmap = None           # (cut row, rows cut, last row) for panels
         self.volts_on = self.amps_on = True   # graphs fit on screen
         self.amp_rows = AMP_ROWS         # amps chart rows (= volts chart)
+        self.vscale = ChartScale(0.2, 0.05)              # volts axis
+        self.ascale = ChartScale(0.05, 0.01, floor=0.0)  # amps axis
         self.sel = {r['name']: r['log_service'] for r in robots}
         self.ros_error = ros_error
         self.show_services = show_services
@@ -1998,9 +2096,14 @@ class MissionControl:
             if k in (ord('m'), ord('M')):
                 self.mark()
                 continue
-            if k in (9, ord('1'), ord('2')):    # TAB: next page; 1, 2: page
-                self.page = (1 - self.page if k == 9 else k - ord('1'))
+            if k in (9, self.c.KEY_BTAB, ord('1'), ord('2'), ord('3')):
+                # TAB: next page, shift-TAB: the one before; 1, 2, 3: page
+                self.page = ((self.page + 1) % 3 if k == 9 else
+                             (self.page - 1) % 3 if k == self.c.KEY_BTAB
+                             else k - ord('1'))
                 self.msg = None              # e.g. 'WARNING M_AMP: PAGE 2'
+                continue
+            if self.page == 2 and self.events_key(k):
                 continue
             if self.logview and self.page == 0:
                 self.logview_key(k)
@@ -2024,6 +2127,26 @@ class MissionControl:
             elif k in (self.c.KEY_UP, self.c.KEY_DOWN, ord('k'), ord('j')) \
                     and services:
                 self.move_sel(-1 if k in (self.c.KEY_UP, ord('k')) else 1)
+
+    def events_key(self, k):
+        """Scroll keys on page 3. -> True if the key was one."""
+        c = self.c
+        page = max(1, self.evpage - 1)
+        if k in (c.KEY_UP, ord('k')):
+            self.evscroll += 1
+        elif k in (c.KEY_DOWN, ord('j')):
+            self.evscroll = max(0, self.evscroll - 1)
+        elif k == c.KEY_PPAGE:
+            self.evscroll += page
+        elif k == c.KEY_NPAGE:
+            self.evscroll = max(0, self.evscroll - page)
+        elif k in (c.KEY_HOME, ord('g')):
+            self.evscroll = 10 ** 6                  # clamped when drawn
+        elif k in (c.KEY_END, ord('G')):
+            self.evscroll = 0                        # follow the newest
+        else:
+            return False
+        return True
 
     def logview_key(self, k):
         """Keys while the service log is shown in place of the list."""
@@ -2072,7 +2195,8 @@ class MissionControl:
 
     def follow_warnings(self, causes):
         """A new WARNING turns to the page that shows it: lamps on page 2,
-        services, ssh and LOS on page 1. New means not on in the last 10 s,
+        services, ssh and LOS on page 1 (page 3 EVENTS stays: it lists
+        them all). New means not on in the last 10 s,
         so a fault that stays on, or flickers, does not keep pulling the
         page back after TAB. If the page shown has a new one too, it stays."""
         now = time.monotonic()
@@ -2083,8 +2207,9 @@ class MissionControl:
             if now - self.warned.get(cause, -1e9) > 10.0:
                 new.append((cause, page))
             self.warned[cause] = now
-        if not new or any(page == self.page for _, page in new):
-            return
+        if not new or self.page == 2 \
+                or any(page == self.page for _, page in new):
+            return                       # page 3 lists every one
         cause, self.page = new[0]
         what = {'ssh': 'NO LINK', 'los': 'LOS'}.get(
             cause, cause.partition(':')[2].upper())
@@ -2098,8 +2223,8 @@ class MissionControl:
         if not self.rec:
             self.say('NOT RECORDING: NO MARK', self.DIM, 4)
             return
-        rows = sorted(f'{kind:<8} {label}: {self.rec.facts.get(key)}'
-                      for key, (kind, label) in self.rec.labels.items())
+        rows = sorted(f'{kind:<8} {label}: {self.log.facts.get(key)}'
+                      for key, (kind, label) in self.log.labels.items())
         attrs = [self.GRN_B, self.AMB, self.RED]
         self.rec.mark('state now:\n' + '\n'.join(rows) + '\n',
                       lambda text, lvl: self.say(text, attrs[lvl], 8))
@@ -2107,6 +2232,8 @@ class MissionControl:
     def record(self, what, text):
         if self.rec:
             self.rec.transaction(what, text)
+        else:
+            self.log.event(what, text)
 
     def start_power(self, robot, verb):
         name = robot['name'].upper()
@@ -2234,7 +2361,11 @@ class MissionControl:
         tb = TIMEBASES[self.tb_idx]
         foot = [(' Q ', self.WHT), ('ABORT   ', self.DIM),
                 ('TAB ', self.WHT),
-                (('GRAPHS   ', 'SERVICES   ')[self.page], self.DIM)]
+                (('GRAPHS   ', 'EVENTS   ', 'SERVICES   ')[self.page],
+                 self.DIM)]
+        if self.page == 2:
+            foot += [('↑↓ PGUP/DN ', self.WHT), ('SCROLL   ', self.DIM),
+                     ('END ', self.WHT), ('FOLLOW   ', self.DIM)]
         if self.page == 1 and self.show_battery:
             foot += [('+/- ', self.WHT),
                      (f'TIMEBASE {fmt_span(tb)}   ', self.DIM)]
@@ -2297,10 +2428,11 @@ class MissionControl:
             x = self.put(h - 1, max(0, x), txt, attr)
             x += 1
 
-        # one robot, one full-width panel on two pages, HOST on top of both.
-        # Page 1: PING, PROGRAM, the services and log, STATUS. Page 2:
-        # WIFI, LOAD, TEMP, the charts, the PWR / MTR lamps. The log
-        # (page 1) or the charts (page 2) take the rows the others leave.
+        # one robot, one full-width panel on three pages, HOST on top of
+        # all. Page 1: PING, PROGRAM, the services and log, STATUS. Page 2:
+        # WIFI, LOAD, TEMP, the charts, the PWR / MTR lamps. Page 3: the
+        # event log. The log (page 1), the charts (page 2) or the events
+        # (page 3) take the rows the others leave.
         r = self.robots[0]
         avail = h - 2
         program = bool(self.bus) and bool(r.get('program_topic'))
@@ -2309,7 +2441,7 @@ class MissionControl:
         if self.page == 0:
             head += 2 + (2 if program else 0)        # sep + PING, PROGRAM
             tail += 2 if self.show_battery else 0    # sep + STATUS
-        else:
+        elif self.page == 1:
             tail += 3 if self.show_battery else 0    # sep + PWR / MTR
         self.tail = tail
         nlog = ch = 0
@@ -2325,6 +2457,8 @@ class MissionControl:
                 if spare >= 3:           # sep, title, at least one line
                     nlog = spare - 1
                     mid += 1 + nlog
+        elif self.page == 2:
+            mid = max(3, avail - head - tail)    # sep, title, the events
         else:
             mid = 6                      # WIFI, LOAD, TEMP: sep + line each
             spare = avail - head - tail - mid
@@ -2378,7 +2512,8 @@ class MissionControl:
             (robot['name'].upper(),
              self.LAMP[GO] if focused else self.WHT), (' ├', frame),
             ('─', frame)] + [
-            p for k, name in enumerate(('1 SERVICES', '2 GRAPHS'))
+            p for k, name in enumerate(('1 SERVICES', '2 GRAPHS',
+                                        '3 EVENTS'))
             for p in ((f' {name} ', self.WHT if k == self.page
                        else self.DIM),)],
             ex)
@@ -2469,6 +2604,13 @@ class MissionControl:
                 self.draw_log(y, ix, ex, robot, side, nrows,
                               sel['unit'].upper() if sel else '')
                 y += nrows
+
+        if self.page == 2:
+            sep(y)
+            y += 1
+            nrows = max(1, y0 + height - self.tail - y - self.over)
+            self.draw_events(y, ix, ex, side, nrows)
+            y += nrows
 
         while y < y0 + height - self.tail:
             side(y)                      # pad down to the tail
@@ -2724,7 +2866,8 @@ class MissionControl:
         chart = None
         if tel and tel['buckets']:
             chart = build_chart(robot, tel['buckets'], time.monotonic(), tb,
-                                cw, ch, self.amp_rows)
+                                cw, ch, self.amp_rows, self.vscale,
+                                self.ascale)
         for r in range(ch):
             side(y + r)
             if chart:
@@ -2873,6 +3016,92 @@ class MissionControl:
         for k, row in enumerate(shown):
             self.segs(y + body - len(shown) + k, ix, list(row), ex)
 
+    def event_attr(self, kind, text):
+        """colour of one event line by what it says: red for faults, amber
+        for cautions, green for good news, white for capcom's own lines"""
+        if kind in ('SEND', 'DONE', 'START', 'QUIT', 'MARK', 'JOURNAL'):
+            return self.WHT
+        if kind == 'FAIL':
+            return self.RED
+        if 'FLAPPING' in text:
+            return self.AMB
+        label, _, val = text.partition(': ')
+        val = val.rpartition(' -> ')[2] if ' -> ' in val else val
+        val = val.rpartition('now ')[2] if val.startswith('settled') else val
+        if kind == 'STATE':
+            return {GO: self.GRN_B, CAUTION: self.AMB,
+                    NOGO: self.RED}.get(val, self.DIM)
+        if kind == 'SERVICE':
+            if 'DEAD' in val or 'FAILED' in val or 'WARNING' in val:
+                return self.RED
+            if 'DEGRADED' in val or val.startswith('ENABLED INACTIVE') \
+                    or 'ACTIVATING' in val or 'DEACTIVATING' in val:
+                return self.AMB
+            return self.DIM if val.startswith('DISABLED') else self.GRN
+        if kind == 'LAMP':
+            if label == 'POWER':
+                return self.RED if val == 'ALERT' else self.GRN
+            if label == 'CMD_TIMEOUT':
+                return self.YEL if val == 'ON' else self.GRN
+            sev = {n: v for _, n, v in PWR_LAMPS + MOT_LAMPS}.get(label, INFO)
+            if val == 'ON' and sev != INFO:
+                return self.RED if sev == STOP else self.AMB
+            return self.GRN
+        if kind in ('LINK', 'SSH'):
+            return self.GRN if val == 'OK' else self.RED
+        if kind in ('PING', 'PI'):
+            return self.GRN if val == 'OK' else self.AMB
+        return self.GRN
+
+    def draw_events(self, y, ix, ex, side, nrows):
+        """Page 3: this run's event log as written (events.log), a title
+        line, then wrapped lines, newest at the bottom."""
+        for r in range(nrows):
+            side(y + r)
+        body = nrows - 1
+        self.evpage = max(1, body)
+        # 'YYYY-MM-DD HH:MM:SS.mmm KIND     text'; continuation lines are
+        # indented to the text (less on a narrow panel)
+        iw = ex - ix
+        pre = min(33, iw // 3)
+        tw = max(10, iw - pre)
+        rows = []
+        for line in self.log.tail():
+            stamp, kind, text = line[:23], line[24:32], line[33:]
+            attr = self.event_attr(kind.strip(), text)
+            head = iw - 33               # text on the first row
+            if head < 10:
+                rows.append(((line[:iw], attr),))
+                rest = line[iw:]
+            else:
+                rows.append(((stamp + ' ', self.DIM), (kind + ' ', attr),
+                             (text[:head], attr)))
+                rest = text[head:]
+            for i in range(0, len(rest), tw):
+                rows.append(((' ' * pre, 0), (rest[i:i + tw], attr)))
+        if self.evscroll:                # scrolled up: new lines must not
+            self.evscroll += max(0, len(rows) - self.evrows)     # move it
+        self.evrows = len(rows)
+        top = max(0, len(rows) - body)
+        self.evscroll = min(self.evscroll, top)
+        start = top - self.evscroll
+        shown = rows[start:start + body]
+        title = [('EVENTS', self.WHT), ('   ', 0)]
+        if self.evscroll:
+            title += [(f'▲ {self.evscroll} LINES UP', self.AMB)]
+        else:
+            title += [('FOLLOWING', self.DIM)]
+        home = os.path.expanduser('~')
+        path = os.path.join(self.rec.dir, 'events.log') if self.rec else ''
+        if path.startswith(home + os.sep):
+            path = '~' + path[len(home):]
+        title += [('   ', 0), (path or 'NOT RECORDING: ON SCREEN ONLY',
+                               self.DIM)]
+        self.segs(y, ix, title, ex)
+        y += 1
+        for k, row in enumerate(shown):
+            self.segs(y + body - len(shown) + k, ix, list(row), ex)
+
     HEART = '\u2665'               # ♥ (in every monospace font, ssh-safe)
 
     def antenna(self, y, ex, poller, svc):
@@ -3007,27 +3236,30 @@ def run_live(robots, defaults, ros_ok, no_services, no_battery,
                                       for r in robots}
     pingers = {r['name']: PingMonitor(r) for r in robots}
     logs = {r['name']: LogStream(r) for r in robots}
-    rec = loop = None
+    r = robots[0]
+    log = EventLog()
+    rec = None
     if record:
-        r = robots[0]
         try:
-            rec = Recorder(r, record[0], record[1], record[2],
+            rec = Recorder(r, log, record[0], record[1], record[2],
                            not no_services)
-            loop = RecordLoop(rec, pollers.get(r['name']),
-                              bus.listeners[r['name']] if bus else None,
-                              pingers[r['name']])
         except OSError as e:
             print(f'capcom: not recording: {e}', file=sys.stderr)
             time.sleep(2)
+    if not rec:
+        log.event('START', f'capcom {capcom_version()} pid {os.getpid()}, '
+                  'not recording')
+    loop = RecordLoop(r, log, rec, pollers.get(r['name']),
+                      bus.listeners[r['name']] if bus else None,
+                      pingers[r['name']])
     try:
         curses.wrapper(lambda scr: MissionControl(
             scr, robots, defaults, bus, pollers, pingers, logs, ros_error,
-            not no_services, not no_battery, rec).run())
+            not no_services, not no_battery, log, rec).run())
     except KeyboardInterrupt:
         pass
     finally:
-        if loop:
-            loop.stop.set()
+        loop.stop.set()
         if rec:
             rec.close()
         for p in pollers.values():

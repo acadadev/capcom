@@ -18,26 +18,28 @@ footer is always the bottom row, however small the terminal; see
 
 ## Pages
 
-The panel has two pages; `TAB` switches, `1` and `2` pick one. The page
-names in the top border show which is on (white) and which is not (dim).
+The panel has three pages; `TAB` goes to the next, `Shift-TAB` to the one
+before, `1` `2` `3` pick one. The page names in the top border show which
+is on (white) and which are not (dim).
 
-| Page 1 SERVICES | Page 2 GRAPHS |
-|---|---|
-| HOST | HOST |
-| PING, PROGRAM | WIFI, LOAD, TEMP |
-| services, then the log | volts chart, amps chart |
-| STATUS | PWR / MTR lamps |
+| Page 1 SERVICES | Page 2 GRAPHS | Page 3 EVENTS |
+|---|---|---|
+| HOST | HOST | HOST |
+| PING, PROGRAM | WIFI, LOAD, TEMP | the event log |
+| services, then the log | volts chart, amps chart | |
+| STATUS | PWR / MTR lamps | |
 
-The log (page 1) and the charts (page 2) take the rows the others leave.
+The log (page 1), the charts (page 2) and the events (page 3) take the
+rows the others leave.
 
 A new WARNING turns to the page that shows its cause, with
 `WARNING <cause>: PAGE n` in the footer for a few seconds: a red lamp
 (`M_AMP`, `V_LOW`, ...) to page 2; a service in red (failed, `DEAD`, or a
 health check at WARNING), `NO LINK` (ssh) or `LOS` to page 1. If the page shown has a new
-WARNING too, it stays. A WARNING that is still on (or went off for less
+WARNING too, it stays. Page 3 always stays: the WARNING is in its list. A WARNING that is still on (or went off for less
 than 10 s) doesn't turn the page again, so you can `TAB` away from it.
 CAUTIONs don't turn the page. The footer lists only the keys of the page shown. The
-state lamp, CAUTION / WARNING, beeps and recording work the same on both
+state lamp, CAUTION / WARNING, beeps and recording work the same on all
 pages.
 
 ## Panel title
@@ -117,6 +119,16 @@ spans the time base shown in the footer: 1, 5, 10, 30 or 60 minutes
 **Amps:** the bus current below it, over the same time and the same height:
 the two charts share their rows equally.
 
+**Scale.** Each chart's scale fits what is on screen, but calmly, so the
+trace doesn't hop: the limits are round numbers (steps of 0.05 V and
+0.01 A), widen at once when a point falls outside (nothing is cut off), and
+narrow only when the data would fit in a range more than one step tighter,
+gliding there over about 30 s. A sag widens the volts scale once; after it
+scrolls off the left edge, the scale slowly comes back. Each column covers
+fixed seconds of the clock, so the trace moves left a column at a time and
+a column changes only when its data does. A new time base starts the scale
+over.
+
 `AWAITING DATA` shows until the first telemetry arrives.
 
 ## Services
@@ -157,6 +169,29 @@ The health checks are set per service in the config: see
 On page 1, below the services, the last lines of the selected service's journal, live
 (`journalctl -f` over ssh). Press `→` to show the log full height in place
 of the service list: see [operating.md](operating.md#log-view).
+
+## Events
+
+Page 3. This run's event log, line for line as capcom writes it to
+`events.log` ([recording.md](recording.md#eventslog)): every change it saw
+on the robot (state, services, lamps, program, link, ssh, ping, Pi
+throttle), every command it sent and its result, and marks. Nothing is
+filtered, counted or shortened; a line wider than the panel wraps, the rest
+indented under the text. Newest at the bottom.
+
+The title line shows `FOLLOWING`, or `▲ n LINES UP` when scrolled back, and
+where the file is (`NOT RECORDING: ON SCREEN ONLY` with `--no-record`: the
+page still works, the lines are only not saved). It keeps the last 5000
+lines of the run.
+
+Colours: red for a fault (`NO GO`, a service `DEAD` or failed, a red lamp,
+`LOS`, ssh errors, a command that failed), amber for a caution (`CAUTION`,
+`DEGRADED`, an orange lamp, ping or throttle trouble, a flapping value),
+yellow for `CMD_TIMEOUT ON`, green for good values and the program, white
+for capcom's own lines (`START`, `SEND`, `DONE`, `MARK`, `QUIT`).
+
+Keys: `↑` `↓` one line, `PgUp` `PgDn` one page, `Home` the oldest,
+`End` back to the newest and follow.
 
 ## Annunciator lamps
 
@@ -220,7 +255,8 @@ When the terminal is too short, capcom shrinks the middle of the page:
 - page 1: first the log section, then rows from the end of the service
   list;
 - page 2: first the amps chart, then the volts chart, then rows from TEMP
-  upwards.
+  upwards;
+- page 3: fewer event lines.
 
 HOST, the panel border and the footer always stay, and also PING, PROGRAM
 and STATUS on page 1 and the PWR and MTR lamp rows on page 2.

@@ -38,10 +38,12 @@ as systemd services.
   topic rates, or a node that must answer.
 - **Logs:** the selected service's journal, live.
 
-The robot's panel has two pages (`TAB`, or `1` / `2`): **1 SERVICES**
-with ping, the running program, the services, the log and the STATUS
-readout, and **2 GRAPHS** with Wi‑Fi, load, temperature, the volts and amps
-charts and the annunciator lamps. HOST is on both.
+The robot's panel has three pages (`TAB`, or `1` / `2` / `3`):
+**1 SERVICES** with ping, the running program, the services, the log and
+the STATUS readout, **2 GRAPHS** with Wi‑Fi, load, temperature, the volts
+and amps charts and the annunciator lamps, and **3 EVENTS** with this run's
+event log: every change capcom saw and every command it sent. HOST is on
+all three.
 
 And from the same screen you can restart, stop, start, enable or disable a
 service, and reboot or power off the robot.
