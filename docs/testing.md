@@ -28,6 +28,7 @@ Flags:
 
 - power: `POWER_ALERT` `R_AMP` `L_AMP` `M_AMP` `V_HIGH` `V_LOW` `AUX` `CMD_TIMEOUT`
 - motor: `FLT_R` `FLT_L`
+- system: `EE_INIT` `RESTART` `CUTOFF` `WDOG` `LASTCUT` `INA219` `PARAM` `EE_WR`
 
 The real packets keep arriving between the fake ones, so lamps may flicker.
 If no real message is seen within 5 s (the robot's driver is down), it
@@ -42,7 +43,9 @@ driving, or on a test domain.
 | Inject | Lamp | Robot | Footer | Beep |
 |---|---|---|---|---|
 | `M_AMP`, `V_LOW`, ... | red | NO GO | WARNING | 3 |
-| `FLT_R`, `FLT_L` | orange | unchanged | unchanged | none |
+| `EE_INIT`, `CUTOFF`, `INA219` | red | NO GO | WARNING | 3 |
+| `RESTART`, `WDOG`, `PARAM`, `EE_WR` | orange | CAUTION | CAUTION | 1 |
+| `FLT_R`, `FLT_L`, `LASTCUT` | orange | unchanged | unchanged | none |
 | `AUX` | green | unchanged | unchanged | none |
 | `CMD_TIMEOUT` | yellow text on the STATUS row | unchanged | unchanged | none |
 

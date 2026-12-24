@@ -14,6 +14,7 @@ display. Real packets keep arriving too, so the lamps may flicker a little.
 
 Flags: POWER_ALERT R_AMP L_AMP M_AMP V_HIGH V_LOW AUX CMD_TIMEOUT (power)
        FLT_R FLT_L (motor)
+       EE_INIT RESTART CUTOFF WDOG LASTCUT INA219 PARAM EE_WR (system)
 """
 import argparse
 import os
@@ -24,6 +25,8 @@ PWR_BITS = {'CMD_TIMEOUT': 0x80, 'POWER_ALERT': 0x40, 'R_AMP': 0x20,
             'L_AMP': 0x10, 'M_AMP': 0x08, 'V_HIGH': 0x04, 'V_LOW': 0x02,
             'AUX': 0x01}
 MOT_BITS = {'FLT_R': 0x80, 'FLT_L': 0x40}
+SYS_BITS = {'EE_INIT': 0x80, 'RESTART': 0x40, 'CUTOFF': 0x20, 'WDOG': 0x10,
+            'LASTCUT': 0x08, 'INA219': 0x04, 'PARAM': 0x02, 'EE_WR': 0x01}
 ROS_SETUP = ['/opt/ros/jazzy/setup.bash',
              '~/workspaces/rosrider_ws/install/setup.bash']
 
@@ -84,12 +87,14 @@ def main():
         domain = int(match[0]['domain_id'])
         topic = match[0].get('topic', topic)
 
-    pwr_set = mot_set = 0
+    pwr_set = mot_set = sys_set = 0
     for name in filter(None, (x.strip().upper() for x in args.flags.split(','))):
         if name in PWR_BITS:
             pwr_set |= PWR_BITS[name]
         elif name in MOT_BITS:
             mot_set |= MOT_BITS[name]
+        elif name in SYS_BITS:
+            sys_set |= SYS_BITS[name]
         else:
             sys.exit(f'diag_inject: unknown flag {name}')
 
@@ -124,6 +129,7 @@ def main():
             msg = real[-1] if real else Diagnostics()   # newest real values
             msg.power_status |= pwr_set
             msg.motor_status |= mot_set
+            msg.system_status |= sys_set
             pub.publish(msg)
             count += 1
             if time.monotonic() >= stop:
@@ -138,7 +144,7 @@ def main():
             rclpy.spin_once(node, timeout_sec=0.05)
         print(f'injected {count} packet(s) over {args.time:g} s on domain '
               f'{domain} {topic}: PWR {msg.power_status} MTR '
-              f'{msg.motor_status} ({args.flags.upper()})')
+              f'{msg.motor_status} SYS {msg.system_status} ({args.flags.upper()})')
     finally:
         node.destroy_node()
         rclpy.try_shutdown()

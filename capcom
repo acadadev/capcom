@@ -83,17 +83,29 @@ AMP_ROWS = 3                # current graph height in the layout budget;
 INFO, WARN, STOP = 0, 1, 2
 CMD_TIMEOUT = 0x80          # in PWR; shown on the readout line instead
 POWER_ALERT = 0x40          # in PWR; clear means POWER GOOD
-# (fault bits are latched by the board firmware; lamps show them as sent)
+# (the lamps show the bits as sent. The firmware latches the amp faults; V_LOW
+# and V_HIGH clear by themselves once the voltage is back inside the limit)
 PWR_LAMPS = [(0x20, 'R_AMP', STOP), (0x10, 'L_AMP', STOP),
              (0x08, 'M_AMP', STOP), (0x04, 'V_HIGH', STOP),
              (0x02, 'V_LOW', STOP), (0x01, 'AUX', INFO)]
 MOT_LAMPS = [(0x80, 'FLT_R', WARN), (0x40, 'FLT_L', WARN),
              (0x04, 'MODE1', INFO), (0x08, 'MODE2', INFO)]
-# lamps shown in their colour but kept out of CAUTION / WARNING (and the beep)
-NO_ALARM = {'FLT_R', 'FLT_L'}
+# the board itself; names as in rosrider_interfaces/README.md, SYSTEM STATUS
+SYS_LAMPS = [(0x80, 'EE_INIT', STOP),    # EEPROM_INIT_ERROR, motors off
+             (0x40, 'RESTART', WARN),    # RESTART_REQUIRED, motors off
+             (0x20, 'CUTOFF', STOP),     # BAT_CUTOFF, power off in 2 s
+             (0x10, 'WDOG', WARN),       # WATCHDOG_RESET, until next reset
+             (0x08, 'LASTCUT', WARN),    # LAST_OFF_BAT_CUTOFF
+             (0x04, 'INA219', STOP),     # INA219_FAULT, motors off; volts and
+                                         # amps stay at the last good values
+             (0x02, 'PARAM', WARN),      # INITIAL_UPDATE_ERROR
+             (0x01, 'EE_WR', WARN)]      # EEPROM_WRITE_ERROR
+# lamps shown in their colour but kept out of CAUTION / WARNING (and the beep).
+# LASTCUT stays on until the next power-off: it would hold CAUTION all day
+NO_ALARM = {'FLT_R', 'FLT_L', 'LASTCUT'}
 
 
-def status_rows(pwr, mot):
+def status_rows(pwr, mot, sys_):
     """-> [(label, value, [text values], [(lamp, lit, severity)])]"""
     def lamps(val, table):
         return [(name, bool(val & bit), sev) for bit, name, sev in table]
@@ -104,7 +116,8 @@ def status_rows(pwr, mot):
     # one POWER lamp, always lit: green = POWER GOOD, red = POWER ALERT
     power = ('POWER', True, STOP if pwr & POWER_ALERT else INFO)
     return [('PWR_STATUS', pwr, [], [power] + lamps(pwr, PWR_LAMPS)),
-            ('MTR_STATUS', mot, [], lamps(mot, MOT_LAMPS) + mot_state)]
+            ('MTR_STATUS', mot, [], lamps(mot, MOT_LAMPS) + mot_state),
+            ('SYS_STATUS', sys_, [], lamps(sys_, SYS_LAMPS))]
 
 
 # --------------------------------------------------------------------------- #
@@ -1039,7 +1052,7 @@ def assess(robot, svc, tel, causes=None):
             else:
                 add(2, 'los', 0)            # STATUS shows LOS
         else:
-            for *_, lamps in status_rows(*last[3:5]):
+            for *_, lamps in status_rows(*last[3:6]):
                 for name, lit, sev in lamps:
                     if lit and sev and name not in NO_ALARM:
                         add(sev, 'lamp:' + name, 1)
@@ -1319,14 +1332,15 @@ def run_once(robots, defaults, ros_ok, no_services, no_battery,
                     out.append(f'  {R}BATTERY: NO DATA ON '
                                f'{robot["topic"]}{N}')
                 else:
-                    _, v, i, pwr, mot, _, ph = last
+                    _, v, i, pwr, mot, sys_, ph = last
                     c = G
                     tmo = (f'  {Y}CMD_TIMEOUT{N}' if pwr & CMD_TIMEOUT
                            else f'  {D}CMD OK{N}')
                     out.append(f'  {D}VOLTS{N} {c}{B}{v:5.2f} V{N}  '
                                f'{D}AMPS{N} {i:5.3f} A  '
                                f'{D}PHASE{N} {ph:+05d}{tmo}')
-                    for label, val, info, lamps in status_rows(pwr, mot):
+                    for label, val, info, lamps in status_rows(
+                            pwr, mot, sys_):
                         lit = [(G, Y, R)[sev]
                                + ('POWER_ALERT' if name == 'POWER' and sev
                                   else 'POWER_GOOD' if name == 'POWER'
@@ -1439,8 +1453,8 @@ def robot_facts(robot, svc, tel, pings):
         last = tel['last']
         if last is not None and tel['age'] <= float(robot['los']):
             f['link'] = ('LINK', 'OK')
-            pwr, mot = last[3], last[4]
-            for *_, lamps in status_rows(pwr, mot):
+            pwr = last[3]
+            for *_, lamps in status_rows(*last[3:6]):
                 for name, lit, sev in lamps:
                     if name == 'POWER':
                         f['lamp:POWER'] = ('POWER', 'ALERT' if sev == STOP
@@ -2430,7 +2444,7 @@ class MissionControl:
 
         # one robot, one full-width panel on three pages, HOST on top of
         # all. Page 1: PING, PROGRAM, the services and log, STATUS. Page 2:
-        # WIFI, LOAD, TEMP, the charts, the PWR / MTR lamps. Page 3: the
+        # WIFI, LOAD, TEMP, the charts, the PWR / MTR / SYS lamps. Page 3: the
         # event log. The log (page 1), the charts (page 2) or the events
         # (page 3) take the rows the others leave.
         r = self.robots[0]
@@ -2442,7 +2456,7 @@ class MissionControl:
             head += 2 + (2 if program else 0)        # sep + PING, PROGRAM
             tail += 2 if self.show_battery else 0    # sep + STATUS
         elif self.page == 1:
-            tail += 3 if self.show_battery else 0    # sep + PWR / MTR
+            tail += 4 if self.show_battery else 0    # sep + PWR / MTR / SYS
         self.tail = tail
         nlog = ch = 0
         self.amps_on = self.volts_on = False
@@ -2480,7 +2494,7 @@ class MissionControl:
         # the footer is the bottom row whatever the panels need: a panel
         # still taller than the screen loses rows from its middle (end of
         # the services list, or TEMP up), keeping the tail: STATUS
-        # (page 1) or the PWR / MTR lamps (page 2), and the border
+        # (page 1) or the status lamps (page 2), and the border
         y = 1
         over = max(0, height - avail)
         self.over = over
@@ -2920,13 +2934,14 @@ class MissionControl:
         last = tel['last'] if tel else None
         los = (tel is not None and (last is None
                                     or tel['age'] > float(robot['los'])))
-        rows = status_rows(*last[3:5]) if last else [
+        rows = status_rows(*last[3:6]) if last else [
             (lab, None, [], [(n, False, sev) for _, n, sev in tbl])
             for lab, tbl in (
                 ('PWR_STATUS', [(0, 'POWER', INFO)] + PWR_LAMPS),
                 ('MTR_STATUS', MOT_LAMPS + [(0, 'R_FWD', INFO),
                                             (0, 'L_FWD', INFO),
-                                            (0, 'DRIVE_-', INFO)]))]
+                                            (0, 'DRIVE_-', INFO)]),
+                ('SYS_STATUS', SYS_LAMPS))]
         for ri, (label, val, info, lamps) in enumerate(rows):
             side(y)
             parts = [(f'{label} ', self.DIM),
@@ -2936,11 +2951,18 @@ class MissionControl:
             # lamps first so they line up in columns across rows
             box = {INFO: self.LAMP[GO], WARN: self.LAMP[CAUTION],
                    STOP: self.LAMP[NOGO]}
+            # 8 lamps don't fit 80 columns with a gap between all of them:
+            # then only where two labels would touch
+            used = sum(len(t) for t, _ in parts) + len(lamps) * (LAMP_W + 1) - 1
+            tight, prev = used > ex - ix, ''
             for k, (name, lit, sev) in enumerate(lamps):
                 attr = box[sev] if lit and not los and val is not None \
                     else self.DIM
-                parts += [(' ', 0)] if k else []
-                parts += [(f'{name:^{LAMP_W}}', attr)]
+                cell = f'{name:^{LAMP_W}}'
+                if k and not (tight and ' ' in (prev[-1], cell[0])):
+                    parts += [(' ', 0)]
+                parts += [(cell, attr)]
+                prev = cell
             for t in info:
                 parts += [('  ', 0), (t, self.GRN)]
             self.segs(y, ix, parts, ex)
@@ -3043,7 +3065,8 @@ class MissionControl:
                 return self.RED if val == 'ALERT' else self.GRN
             if label == 'CMD_TIMEOUT':
                 return self.YEL if val == 'ON' else self.GRN
-            sev = {n: v for _, n, v in PWR_LAMPS + MOT_LAMPS}.get(label, INFO)
+            sev = {n: v for _, n, v in PWR_LAMPS + MOT_LAMPS + SYS_LAMPS
+                   }.get(label, INFO)
             if val == 'ON' and sev != INFO:
                 return self.RED if sev == STOP else self.AMB
             return self.GRN

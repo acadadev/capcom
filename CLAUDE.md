@@ -67,7 +67,7 @@ the state then and what the robot said over ssh.
 Read-only: one ssh poll, and 3 s listening on the robot's domain
 (subscribe only). It takes no lock, so it runs next to the user's capcom,
 and records nothing. It prints host, load, temp, Wi‑Fi, ping, volts / amps,
-the PWR / MTR status bytes decoded, every service (state, pid, CPU* average
+the PWR / MTR / SYS status bytes decoded, every service (state, pid, CPU* average
 since start, memory, since) and, with `--log`, that service's journal tail.
 capcom sources the ROS setup files itself when `rclpy` is missing.
 
@@ -118,7 +118,7 @@ empty one). With no real robot on that domain it publishes zeros.
 | Robot commands | `service_action`, `SERVICE_ACTIONS`, `ALL_ACTIONS`, `POWER_SCRIPT`, `robot_power` |
 | Ping, logs | `PingMonitor`, `LogStream`, `parse_journal`, `journal_cmd` |
 | ROS | `ensure_ros`, `Listener` (diagnostics, topic rates, node replies, program topic), `RosBus` |
-| Health and alarms | `status_rows` (PWR / MTR bits), `service_health`, `assess` (GO / CAUTION / NO GO and its causes), `throttle_text` |
+| Health and alarms | `status_rows` (PWR / MTR / SYS bits), `service_health`, `assess` (GO / CAUTION / NO GO and its causes), `throttle_text` |
 | Charts | `build_chart`, `ChartScale` (axis that doesn't hop), `line_chart`, `plot_rows` |
 | `--once` | `run_once` |
 | Events and recording | `robot_facts`, `EventLog` (in memory, page 3), `Recorder` (files), `RecordLoop`, `JournalCapture`, `MARK_SCRIPT`, `JOURNAL_SCRIPT` |
@@ -167,7 +167,7 @@ empty one). With no real robot on that domain it publishes zeros.
 - One robot per run; one terminal per robot.
 - The board firmware latches faults; capcom doesn't. No voltage thresholds
   of capcom's own: only the board's `V_LOW` / `V_HIGH` bits alarm.
-- `FLT_R` / `FLT_L` are orange lamps without CAUTION or beep. `CMD_TIMEOUT`
+- `FLT_R` / `FLT_L` / `LASTCUT` are orange lamps without CAUTION or beep. `CMD_TIMEOUT`
   is a notice (yellow text), not an alarm.
 - A service's health is its processes in the unit's cgroup plus one light
   heartbeat (a topic rate, or a node answering `list_parameters`).

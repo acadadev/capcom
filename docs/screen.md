@@ -29,7 +29,7 @@ is on (white) and which are not (dim).
 | HOST | HOST | HOST |
 | PING, PROGRAM | WIFI, LOAD, TEMP | the event log |
 | services, then the log | volts chart, amps chart | |
-| STATUS | PWR / MTR lamps | |
+| STATUS | PWR / MTR / SYS lamps | |
 
 The log (page 1), the charts (page 2) and the events (page 3) take the
 rows the others leave.
@@ -209,9 +209,29 @@ On page 2, at the bottom. The ROSRider board's status bytes, as lamps:
 | | `MODE1` `MODE2` | green: driver mode bits |
 | | `R_FWD`/`R_REV`, `L_FWD`/`L_REV` | always lit: wheel direction |
 | | `DRIVE_n` | always lit: drive mode |
+| `SYS_STATUS` | `EE_INIT` | red: EEPROM failed at boot, the board runs on defaults; motors off |
+| | `RESTART` | orange: a changed parameter needs a board reset (the node sends it, so it is short); motors off |
+| | `CUTOFF` | red: battery empty, the board powers off in 2 s; motors off |
+| | `WDOG` | orange: the board's program had stopped and it reset itself; on until the next reset |
+| | `LASTCUT` | orange: the last power-off was a battery cutoff; on until the next power-off (shown only, no alarm) |
+| | `INA219` | red: no battery reading for 1 s; motors off until a board reset, also when the sensor comes back |
+| | `PARAM` | orange: a stored parameter was refused at boot |
+| | `EE_WR` | orange: the last EEPROM write failed |
 
-The number after the row name is the byte as received. Fault bits are latched
-by the board's firmware, so a lamp stays lit until the board clears it.
+The number after the row name is the byte as received, and the lamps show
+the bits as sent. The board's firmware latches the over-current bits, so
+those lamps stay lit until the board clears them. `V_LOW` comes after 1 s
+below the limit, and `V_LOW` and `V_HIGH` clear by themselves once the
+voltage is 0.3 V back inside it.
+
+While `INA219` is lit, the volts and amps on STATUS and the charts are the
+last good values, frozen (0 if there was none since boot): they look normal,
+but they are not live.
+
+The SYS bits are named in full in `rosrider_interfaces/README.md` (SYSTEM
+STATUS) of the rosrider repo. Boards with older firmware (caretta's, as of
+2026-12-24) don't have all of these bits: there, a dark SYS lamp doesn't
+prove that all is well.
 
 ## Footer
 
@@ -236,6 +256,7 @@ errors) show in place of the keys for a few seconds.
 - a checked service is `DEAD` (a required process is missing)
 - no diagnostics for `los` seconds (`LOS`)
 - a red PWR lamp: POWER ALERT, R_AMP, L_AMP, M_AMP, V_HIGH, V_LOW
+- a red SYS lamp: EE_INIT, CUTOFF, INA219
 
 **CAUTION:**
 
@@ -243,8 +264,9 @@ errors) show in place of the keys for a few seconds.
 - a checked service is `DEGRADED` (topic too slow or silent, node not
   answering)
 - the Pi is under-voltage, throttled, capped or hot right now
+- an orange SYS lamp: RESTART, WDOG, PARAM, EE_WR
 
-`FLT_R` and `FLT_L` light orange but raise no alarm and no beep.
+`FLT_R`, `FLT_L` and `LASTCUT` light orange but raise no alarm and no beep.
 
 When the robot gets worse it beeps: once for CAUTION, three times for NO GO,
 at most once every 10 s for the same state. Getting better is silent, and so
@@ -261,4 +283,4 @@ When the terminal is too short, capcom shrinks the middle of the page:
 - page 3: fewer event lines.
 
 HOST, the panel border and the footer always stay, and also PING, PROGRAM
-and STATUS on page 1 and the PWR and MTR lamp rows on page 2.
+and STATUS on page 1 and the PWR, MTR and SYS lamp rows on page 2.

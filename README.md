@@ -33,7 +33,7 @@ as systemd services.
   (under-voltage, capped, throttled, hot).
 - **Power:** bus voltage and current from the ROSRider board, with a strip
   chart (1 to 60 minutes) and a LOS alarm when telemetry stops.
-- **Annunciators:** the board's power and motor status bits as lamps
+- **Annunciators:** the board's power, motor and system status bits as lamps
   (over-current, over/under-voltage, motor faults, drive mode, direction).
 - **Services:** every `*_upstart` systemd service on the robot with its
   enabled/running state, and a health check per service: required processes,
