@@ -153,20 +153,82 @@ empty one). With no real robot on that domain it publishes zeros.
   decided against it.
 - `python3 -m pyflakes capcom` has three known warnings (unused `rclpy`, `Diagnostics`,
   `lock`); there should be no others.
-- Test without the robots: a fake ssh on `PATH` that runs the command locally
-  (and refuses `sudo`, `reboot`, `poweroff`), a fake `systemctl` that maps
-  the units to harmless ones, and a config whose `ros_dir` points at a folder
-  of `*_upstart.d` directories, with a spare `domain_id`. Run it in tmux as
-  above.
-- Screenshots in `docs/img`: ask the user before re-rendering them. They are
-  made from a live copy at 100×46 (`capture-pane -e`, then ANSI to PNG with
-  rich and PIL, DejaVu Sans Mono 16).
+- Test before saying it works: see below.
+- Edit Markdown and code with the edit tools, not through a shell heredoc:
+  the examples here contain their own `EOF`, and the rest of the text would
+  run as commands.
+
+### Quick test, no robot and no ssh
+
+Enough for lamps, alarms, charts, events and layout. The test files are not
+in the repo and the scratchpad gets wiped, so make them again:
+
+```bash
+S=/path/to/scratchpad
+C=~/Documents/REPOS/capcom
+mkdir -p $S/run $S/rec
+cat > $S/fake.yaml <<EOF
+defaults: {record_dir: $S/rec}
+robots:
+  - {name: fakebot, host: fakebot, ping_host: 127.0.0.1, domain_id: 88, model: duckiebot, services: {}}
+EOF
+export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+tmux -L ct new-session -d -s t -x 100 -y 34 \
+  "env XDG_RUNTIME_DIR=$S/run ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST $C/capcom -c $S/fake.yaml fakebot --no-services --no-beep"
+sleep 4; tmux -L ct send-keys -t t 2
+$C/diag_inject -d 88 -f M_AMP,WDOG -t 4    # 3 s after it ends: LOS, NO GO
+tmux -L ct capture-pane -p -t t
+tmux -L ct send-keys -t t q
+```
+
+- Look at 100×34, 80×24 and 80×13: the footer and the tail (STATUS, or the
+  lamps) must stay, and nothing may run past the border.
+- Try `--once`, `--no-services`, `--no-battery` and `--no-record` too.
+- `assess`, `robot_facts`, `build_chart` and `ChartScale` are quicker to test
+  directly: load `capcom` with `importlib.machinery.SourceFileLoader`.
+- Services, logs and commands need the ssh half: put a fake `ssh` on `PATH`
+  that runs the command locally and refuses `sudo`, `reboot` and
+  `poweroff`, plus a fake `systemctl` that maps the units to harmless ones,
+  and point `ros_dir` at a folder of `*_upstart.d` directories.
+- When the user asks to see a fault on the real robot:
+  `diag_inject duckiebot -f FLAG -t 4 -r 100`. First check that the user's
+  capcom was started after the change. The fake faults end up in their
+  recording: tell them from when to when.
+
+### Adding or changing a lamp
+
+1. `PWR_LAMPS` / `MOT_LAMPS` / `SYS_LAMPS`: bit, label (at most `LAMP_W` = 7
+   characters), severity. `STOP` = red, NO GO; `WARN` = orange, CAUTION;
+   `INFO` = green. `status_rows` feeds the screen, `--once`, `assess` and
+   `robot_facts`, so alarms and events follow by themselves.
+2. A lamp that stays on for long goes in `NO_ALARM`, or CAUTION never ends.
+3. A new row also needs one more `tail` row for page 2 in `draw`, the
+   no-data rows in `draw_status`, and the table in `event_attr`.
+4. Add the flag to `diag_inject`, and update `docs/screen.md` (lamps, what
+   sets CAUTION and NO GO) and `docs/testing.md`.
+
+The bits are defined in the rosrider repo, `rosrider_interfaces/README.md`.
+caretta's board may have older firmware than duckiebot's: check what a bit
+means there before it raises an alarm.
+
+### Screenshots (`docs/img`)
+
+Ask the user before retaking them. Use a live copy at 100×46
+(`capture-pane -e`), then ANSI to PNG with rich (`Text.from_ansi`) and PIL,
+DejaVu Sans Mono 16. `capcom.png` is page 1, `graphs.png` page 2,
+`events.png` page 3, `logview.png` the log view.
+
+The user wants something in the graphs, and only they can drive the robot:
+start the copy, ask them to drive, and capture soon after. With `-t 60` the
+charts are full after a minute. Look at the picture before committing it.
 
 ## Decisions the user made (keep them)
 
 - One robot per run; one terminal per robot.
-- The board firmware latches faults; capcom doesn't. No voltage thresholds
-  of capcom's own: only the board's `V_LOW` / `V_HIGH` bits alarm.
+- capcom shows the status bits as sent and latches nothing: that is the
+  firmware's job (it latches the amp faults; `V_LOW` / `V_HIGH` clear by
+  themselves). No voltage thresholds of capcom's own: only the board's
+  `V_LOW` / `V_HIGH` bits alarm.
 - `FLT_R` / `FLT_L` / `LASTCUT` are orange lamps without CAUTION or beep. `CMD_TIMEOUT`
   is a notice (yellow text), not an alarm.
 - A service's health is its processes in the unit's cgroup plus one light
@@ -179,3 +241,13 @@ empty one). With no real robot on that domain it publishes zeros.
 - A new WARNING turns to the page that shows its cause (not from page 3).
 - Service commands in the log view run without confirmation (the user
   found confirming too slow).
+
+## Open items (2026-12-24)
+
+Not asked for yet: offer them, don't just do them.
+
+- `docs/robot-setup.md` should be rewritten around the `rosrider_sysinit`
+  repo. On hold until the user says that repo is done.
+- `--once` checks only that a service's processes run (no topic rates, no
+  node replies), and doesn't print the robot's GO / CAUTION / NO GO.
+- The `SYS_STATUS` lamps have not been tried with caretta.
